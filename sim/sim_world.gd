@@ -1,0 +1,394 @@
+class_name SimWorld
+extends RefCounted
+## Authoritative world state and the fixed tick pipeline.
+##
+## Pure simulation: no scene tree, no rendering, no networking. Only SimClock
+## constructs one, and SimClock refuses to do so off the multiplayer authority,
+## which is how the "sim runs only on the host" law is enforced.
+##
+## Persistence model: load_from_db pulls the entire world into memory; the sim
+## mutates memory only; flush_to_db rewrites all dynamic tables. Every value
+## that influences a tick (including rng state and id counters) round-trips,
+## so save → reload resumes tick-for-tick identically.
+
+const TICKS_PER_DAY := 144
+const MINUTES_PER_TICK := 10
+
+var db_path := ""
+var params := {}          # full worldgen_params.json; tuning under params.tuning
+var rng := RandomNumberGenerator.new()
+
+var current_tick := 0
+var world_seed := 0
+var days_since_outbreak := 0
+var next_noise_id := 1
+var next_horde_id := 1
+
+var items := {}           # item_id -> {name, category, weight, spoils}
+var regions := {}         # region_id -> {name, kind, cx, cy, radius, density}
+var buildings := {}       # building_id -> {type, x, y, region_id, initial_stock, container_ids: []}
+var containers := {}      # container_id -> {building_id, type, items: {item_id: qty}}
+var groups := {}          # group_id -> full mutable group dict incl. inventory: {item_id: qty}
+var noise_events: Array = []   # [{id, x, y, magnitude, initial_mag, tick_created, drifters}]
+var hordes := {}          # horde_id -> {x, y, size, target_x, target_y, has_target, ticks_since_stimulus}
+
+var pending_log: Array = []    # event rows not yet flushed: {tick, event_type, message, data}
+var log_seq := 0               # total events ever logged (db rows + pending)
+
+var _scavengers := ScavengerSystem.new()
+var _noise := NoiseSystem.new()
+var _hordes := HordeSystem.new()
+var _raids := RaidSystem.new()
+
+
+func p(key: String):
+	return params.tuning[key]
+
+
+# ------------------------------------------------------------------ tick loop
+
+## One fixed tick = 10 in-game minutes. Order is the architectural contract:
+## groups act, then noise propagates, then hordes behave, then (daily) needs
+## and desperation update.
+func advance_tick() -> void:
+	current_tick += 1
+	_scavengers.tick(self)
+	_noise.tick(self)
+	_hordes.tick(self)
+	if current_tick % TICKS_PER_DAY == 0:
+		days_since_outbreak += 1
+		_raids.daily_needs_update(self)
+		log_event("day", "Day %d begins." % days_since_outbreak)
+
+
+func resolve_raid(attacker: Dictionary, defender: Dictionary) -> void:
+	_raids.resolve(self, attacker, defender)
+
+
+func emit_noise(x: float, y: float, magnitude: float) -> void:
+	_noise.emit(self, x, y, magnitude)
+
+
+func minutes_of_day() -> int:
+	return (current_tick * MINUTES_PER_TICK) % 1440
+
+
+func datetime_string() -> String:
+	var minutes := minutes_of_day()
+	@warning_ignore("integer_division")
+	return "Day %d %02d:%02d" % [current_tick / TICKS_PER_DAY, minutes / 60, minutes % 60]
+
+
+func log_event(event_type: String, message: String, data := {}) -> void:
+	log_seq += 1
+	pending_log.append({
+		"tick": current_tick, "event_type": event_type, "message": message,
+		"data": JSON.stringify(data) if not data.is_empty() else "",
+		"seq": log_seq,
+	})
+
+
+# ------------------------------------------------------------ inventory logic
+
+## The only way items ever change hands. Moves up to `qty` of `item_id` from
+## one inventory dict to another and returns the amount actually moved.
+## Items are never created or destroyed anywhere in the sim.
+func transfer_item(from_inv: Dictionary, to_inv: Dictionary, item_id: int, qty: int) -> int:
+	var available: int = from_inv.get(item_id, 0)
+	var moved: int = mini(qty, available)
+	if moved <= 0:
+		return 0
+	if available - moved == 0:
+		from_inv.erase(item_id)
+	else:
+		from_inv[item_id] = available - moved
+	to_inv[item_id] = to_inv.get(item_id, 0) + moved
+	return moved
+
+
+func inventory_weight(inv: Dictionary) -> float:
+	var total := 0.0
+	for item_id in inv:
+		total += items[item_id].weight * inv[item_id]
+	return total
+
+
+func inventory_category_total(inv: Dictionary, category: String) -> int:
+	var total := 0
+	for item_id in inv:
+		if items[item_id].category == category:
+			total += inv[item_id]
+	return total
+
+
+func building_stock(building_id: int) -> int:
+	var total := 0
+	for container_id in buildings[building_id].container_ids:
+		for item_id in containers[container_id].items:
+			total += containers[container_id].items[item_id]
+	return total
+
+
+func building_fullness(building_id: int) -> float:
+	var initial: int = buildings[building_id].initial_stock
+	if initial <= 0:
+		return 0.0
+	return clampf(float(building_stock(building_id)) / float(initial), 0.0, 1.0)
+
+
+func group_supply_days(group: Dictionary) -> float:
+	var food := inventory_category_total(group.inventory, "food")
+	return float(food) / (float(group.member_count) * float(p("food_units_per_member_day")))
+
+
+func nearest_region_id(x: float, y: float) -> int:
+	var best_id := -1
+	var best_dist := INF
+	for region_id in regions:
+		var region: Dictionary = regions[region_id]
+		var d: float = Vector2(x, y).distance_to(Vector2(region.cx, region.cy))
+		if d < best_dist:
+			best_dist = d
+			best_id = region_id
+	return best_id
+
+
+# -------------------------------------------------------------- persistence
+
+func load_from_db(p_db_path: String) -> bool:
+	db_path = p_db_path
+	params = JSON.parse_string(FileAccess.get_file_as_string("res://data/worldgen_params.json"))
+	var db := SimDB.new()
+	if not db.open(db_path):
+		return false
+
+	var ws: Dictionary = db.rows("SELECT * FROM world_state WHERE id = 1")[0]
+	current_tick = ws.current_tick
+	world_seed = ws.world_seed
+	days_since_outbreak = ws.days_since_outbreak
+	next_noise_id = ws.next_noise_id
+	next_horde_id = ws.next_horde_id
+	rng.state = ws.rng_state
+
+	items.clear()
+	for row in db.rows("SELECT * FROM item_catalog ORDER BY id"):
+		items[int(row.id)] = { "name": row.name, "category": row.category, "weight": float(row.weight), "spoils": int(row.spoils) }
+
+	regions.clear()
+	for row in db.rows("SELECT * FROM regions ORDER BY id"):
+		regions[int(row.id)] = { "name": row.name, "kind": row.kind, "cx": float(row.center_x),
+			"cy": float(row.center_y), "radius": float(row.radius), "density": float(row.zombie_density) }
+
+	buildings.clear()
+	for row in db.rows("SELECT * FROM buildings ORDER BY id"):
+		buildings[int(row.id)] = { "type": row.type, "x": float(row.x), "y": float(row.y),
+			"region_id": int(row.region_id), "initial_stock": int(row.initial_stock), "container_ids": [] }
+
+	containers.clear()
+	for row in db.rows("SELECT * FROM containers ORDER BY id"):
+		containers[int(row.id)] = { "building_id": int(row.building_id), "type": row.container_type, "items": {} }
+		buildings[int(row.building_id)].container_ids.append(int(row.id))
+	for row in db.rows("SELECT * FROM container_items ORDER BY container_id, item_id"):
+		containers[int(row.container_id)].items[int(row.item_id)] = int(row.quantity)
+
+	groups.clear()
+	for row in db.rows("SELECT * FROM npc_groups ORDER BY id"):
+		groups[int(row.id)] = {
+			"id": int(row.id), "name": row.name, "archetype": row.archetype,
+			"home_region": int(row.home_region), "home_building_id": int(row.home_building_id),
+			"member_count": int(row.member_count), "aggression": float(row.aggression),
+			"desperation": float(row.desperation), "x": float(row.x), "y": float(row.y),
+			"state": row.state,
+			"target_building_id": int(row.target_building_id) if row.target_building_id != null else -1,
+			"raid_target_group_id": int(row.raid_target_group_id) if row.raid_target_group_id != null else -1,
+			"action_ticks_left": int(row.action_ticks_left), "next_decision_tick": int(row.next_decision_tick),
+			"trip_start_weight": float(row.trip_start_weight),
+			"inventory": {},
+		}
+	for row in db.rows("SELECT * FROM group_inventory ORDER BY group_id, item_id"):
+		groups[int(row.group_id)].inventory[int(row.item_id)] = int(row.quantity)
+
+	noise_events.clear()
+	for row in db.rows("SELECT * FROM noise_events ORDER BY id"):
+		noise_events.append({ "id": int(row.id), "x": float(row.x), "y": float(row.y),
+			"magnitude": float(row.magnitude), "initial_mag": float(row.initial_mag),
+			"tick_created": int(row.tick_created), "drifters": float(row.drifters) })
+
+	hordes.clear()
+	for row in db.rows("SELECT * FROM hordes ORDER BY id"):
+		hordes[int(row.id)] = { "x": float(row.x), "y": float(row.y), "size": float(row.size),
+			"target_x": float(row.target_x) if row.target_x != null else 0.0,
+			"target_y": float(row.target_y) if row.target_y != null else 0.0,
+			"has_target": int(row.has_target) == 1, "ticks_since_stimulus": int(row.ticks_since_stimulus) }
+
+	log_seq = int(db.scalar("SELECT COUNT(*) FROM event_log", [], 0))
+	pending_log.clear()
+	db.close()
+	print("SimWorld: loaded %s (tick %d, %d buildings, %d groups)" % [db_path, current_tick, buildings.size(), groups.size()])
+	return true
+
+
+func flush_to_db() -> bool:
+	var db := SimDB.new()
+	if not db.open(db_path):
+		return false
+	db.begin()
+
+	db.exec("UPDATE world_state SET current_tick = ?, days_since_outbreak = ?, ingame_datetime = ?, rng_state = ?, next_noise_id = ?, next_horde_id = ? WHERE id = 1",
+		[current_tick, days_since_outbreak, datetime_string(), rng.state, next_noise_id, next_horde_id])
+
+	db.exec("UPDATE regions SET zombie_density = 0")
+	for region_id in regions:
+		db.exec("UPDATE regions SET zombie_density = ? WHERE id = ?", [regions[region_id].density, region_id])
+
+	db.exec("DELETE FROM container_items")
+	for container_id in containers:
+		for item_id in containers[container_id].items:
+			db.exec("INSERT INTO container_items (container_id, item_id, quantity) VALUES (?, ?, ?)",
+				[container_id, item_id, containers[container_id].items[item_id]])
+
+	db.exec("DELETE FROM group_inventory")
+	db.exec("DELETE FROM npc_groups")
+	for group_id in groups:
+		var g: Dictionary = groups[group_id]
+		db.exec("INSERT INTO npc_groups (id, name, archetype, home_region, home_building_id, member_count, aggression, desperation, x, y, state, target_building_id, raid_target_group_id, action_ticks_left, next_decision_tick, trip_start_weight) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+			[group_id, g.name, g.archetype, g.home_region, g.home_building_id, g.member_count,
+			g.aggression, g.desperation, g.x, g.y, g.state,
+			null if g.target_building_id < 0 else g.target_building_id,
+			null if g.raid_target_group_id < 0 else g.raid_target_group_id,
+			g.action_ticks_left, g.next_decision_tick, g.trip_start_weight])
+		for item_id in g.inventory:
+			db.exec("INSERT INTO group_inventory (group_id, item_id, quantity) VALUES (?, ?, ?)",
+				[group_id, item_id, g.inventory[item_id]])
+
+	db.exec("DELETE FROM noise_events")
+	for ev in noise_events:
+		db.exec("INSERT INTO noise_events (id, x, y, magnitude, initial_mag, tick_created, drifters) VALUES (?, ?, ?, ?, ?, ?, ?)",
+			[ev.id, ev.x, ev.y, ev.magnitude, ev.initial_mag, ev.tick_created, ev.drifters])
+
+	db.exec("DELETE FROM hordes")
+	for horde_id in hordes:
+		var h: Dictionary = hordes[horde_id]
+		db.exec("INSERT INTO hordes (id, x, y, size, target_x, target_y, has_target, ticks_since_stimulus) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+			[horde_id, h.x, h.y, h.size,
+			h.target_x if h.has_target else null, h.target_y if h.has_target else null,
+			1 if h.has_target else 0, h.ticks_since_stimulus])
+
+	for entry in pending_log:
+		db.exec("INSERT INTO event_log (id, tick, event_type, message, data) VALUES (?, ?, ?, ?, ?)",
+			[entry.seq, entry.tick, entry.event_type, entry.message, entry.data])
+	pending_log.clear()
+
+	db.commit()
+	db.close()
+	print("SimWorld: saved %s at tick %d" % [db_path, current_tick])
+	return true
+
+
+# ------------------------------------------------- snapshots for replication
+
+## Static world description, sent once to each joining client.
+func static_snapshot() -> Dictionary:
+	var building_list := []
+	for building_id in buildings:
+		var b: Dictionary = buildings[building_id]
+		building_list.append([building_id, b.type, b.x, b.y])
+	var region_list := []
+	for region_id in regions:
+		var r: Dictionary = regions[region_id]
+		region_list.append([r.cx, r.cy, r.kind, r.radius])
+	return { "world_size": params.world.size, "buildings": building_list, "regions": region_list }
+
+
+## Compact dynamic state, pushed to clients on a timer. Building fullness is
+## ordered exactly like static_snapshot's building list.
+func snapshot() -> Dictionary:
+	var fullness := PackedFloat32Array()
+	fullness.resize(buildings.size())
+	var idx := 0
+	for building_id in buildings:
+		fullness[idx] = building_fullness(building_id)
+		idx += 1
+
+	var group_list := []
+	for group_id in groups:
+		var g: Dictionary = groups[group_id]
+		group_list.append([group_id, snappedf(g.x, 0.1), snappedf(g.y, 0.1), g.member_count, snappedf(g.desperation, 0.01), g.state])
+
+	var horde_list := []
+	for horde_id in hordes:
+		var h: Dictionary = hordes[horde_id]
+		horde_list.append([horde_id, snappedf(h.x, 0.1), snappedf(h.y, 0.1), snappedf(h.size, 0.1)])
+
+	var noise_list := []
+	for ev in noise_events:
+		noise_list.append([snappedf(ev.x, 0.1), snappedf(ev.y, 0.1), snappedf(ev.magnitude, 0.1), current_tick - ev.tick_created])
+
+	var log_tail := []
+	var start: int = maxi(0, pending_log.size() - 6)
+	for i in range(start, pending_log.size()):
+		log_tail.append([pending_log[i].seq, pending_log[i].message])
+
+	var ambient := 0.0
+	for region_id in regions:
+		ambient += regions[region_id].density
+	var horde_total := 0.0
+	for horde_id in hordes:
+		horde_total += hordes[horde_id].size
+	var drifting := 0.0
+	for ev in noise_events:
+		drifting += ev.drifters
+
+	return {
+		"tick": current_tick, "datetime": datetime_string(),
+		"fullness": fullness, "groups": group_list, "hordes": horde_list, "noises": noise_list,
+		"log": log_tail,
+		"zombies": [snappedf(ambient, 0.1), snappedf(horde_total, 0.1), snappedf(drifting, 0.1)],
+	}
+
+
+# -------------------------------------------------------------- inspection
+
+func report(kind: String, id: int) -> String:
+	match kind:
+		"building":
+			return _building_report(id)
+		"group":
+			return _group_report(id)
+	return "Unknown inspect target."
+
+
+func _building_report(building_id: int) -> String:
+	if not buildings.has(building_id):
+		return "Building %d does not exist." % building_id
+	var b: Dictionary = buildings[building_id]
+	var lines := ["[Building %d] %s in %s — stock %d/%d" %
+		[building_id, b.type, regions[b.region_id].name, building_stock(building_id), b.initial_stock]]
+	for container_id in b.container_ids:
+		var c: Dictionary = containers[container_id]
+		if c.items.is_empty():
+			lines.append("  %s #%d: empty" % [c.type, container_id])
+			continue
+		var parts := []
+		for item_id in c.items:
+			parts.append("%s x%d" % [items[item_id].name, c.items[item_id]])
+		lines.append("  %s #%d: %s" % [c.type, container_id, ", ".join(parts)])
+	return "\n".join(lines)
+
+
+func _group_report(group_id: int) -> String:
+	if not groups.has(group_id):
+		return "Group %d no longer exists." % group_id
+	var g: Dictionary = groups[group_id]
+	var lines := ["[Group %d] %s (%s) — %d members, state %s" % [group_id, g.name, g.archetype, g.member_count, g.state],
+		"  home: building %d (%s) | aggression %.2f | desperation %.2f | supply %.1f days" %
+		[g.home_building_id, regions[g.home_region].name, g.aggression, g.desperation, group_supply_days(g)],
+		"  carrying %.1f / %.1f weight" % [inventory_weight(g.inventory), g.member_count * float(p("carry_per_member"))]]
+	if g.inventory.is_empty():
+		lines.append("  inventory: empty")
+	else:
+		var parts := []
+		for item_id in g.inventory:
+			parts.append("%s x%d" % [items[item_id].name, g.inventory[item_id]])
+		lines.append("  inventory: " + ", ".join(parts))
+	return "\n".join(lines)

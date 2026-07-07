@@ -1,0 +1,16 @@
+# Godot 4 generated files
+.godot/
+*.translation
+
+# Runtime world databases (live in user:// normally; never commit test dbs)
+*.db
+*.db-shm
+*.db-wal
+
+# Export / build output
+export_presets.cfg
+*.tmp
+
+# OS cruft
+Thumbs.db
+Desktop.ini

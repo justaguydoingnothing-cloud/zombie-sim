@@ -1,0 +1,29 @@
+; Engine configuration file.
+; It's best edited using the editor UI and not directly,
+; since the parameters that go here are not all obvious.
+
+config_version=5
+
+[application]
+
+config/name="Zombie Sim Prototype"
+config/description="Milestone 1: headless co-op world simulation prototype. Host-authoritative sim, SQLite persistence, 2D debug map."
+run/main_scene="res://scenes/main_menu.tscn"
+config/features=PackedStringArray("4.7", "GL Compatibility")
+config/icon="res://icon.svg"
+
+[autoload]
+
+Net="*res://net/network_manager.gd"
+SimClock="*res://sim/sim_clock.gd"
+CliRunner="*res://tools/cli_runner.gd"
+
+[display]
+
+window/size/viewport_width=1280
+window/size/viewport_height=800
+
+[rendering]
+
+renderer/rendering_method="gl_compatibility"
+renderer/rendering_method.mobile="gl_compatibility"

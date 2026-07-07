@@ -1,0 +1,123 @@
+{
+	"world": {
+		"size": 2200.0,
+		"center": [1100.0, 1100.0]
+	},
+
+	"regions": {
+		"commercial": { "radius": 260.0, "zombie_density": 130.0 },
+		"residential": {
+			"count": 4,
+			"radius": 240.0,
+			"ring_distance": 540.0,
+			"zombie_density": 70.0
+		},
+		"rural": { "inner": 800.0, "outer": 1060.0, "zombie_density": 30.0 }
+	},
+
+	"buildings": {
+		"commercial": { "supermarket": 4, "pharmacy": 3, "gunshop": 2, "gas_station": 3, "house": 18 },
+		"residential": { "house": 68, "gas_station": 1 },
+		"rural": { "house": 46, "gas_station": 2 },
+		"residential_grid_spacing": 44.0,
+		"residential_jitter": 7.0
+	},
+
+	"loot_tables": {
+		"house": [
+			{ "type": "pantry", "count": [1, 1], "rolls": [
+				["canned_food", 0.5, 1, 1], ["dried_meat", 0.2, 1, 1],
+				["water_bottle", 0.4, 1, 1], ["fresh_produce", 0.25, 1, 1],
+				["whiskey", 0.2, 1, 2], ["playing_cards", 0.15, 1, 1] ] },
+			{ "type": "bathroom_cabinet", "count": [1, 1], "rolls": [
+				["bandages", 0.6, 1, 3], ["painkillers", 0.5, 1, 2],
+				["antibiotics", 0.12, 1, 1], ["cigarettes", 0.25, 1, 3] ] },
+			{ "type": "garage", "count": [0, 1], "rolls": [
+				["hammer", 0.3, 1, 1], ["crowbar", 0.2, 1, 1],
+				["duct_tape", 0.4, 1, 2], ["gasoline", 0.3, 1, 2],
+				["batteries", 0.4, 1, 3], ["flashlight", 0.25, 1, 1],
+				["pistol_ammo", 0.08, 6, 20] ] }
+		],
+		"supermarket": [
+			{ "type": "shelf", "count": [6, 9], "rolls": [
+				["canned_food", 0.9, 1, 4], ["water_bottle", 0.8, 1, 3],
+				["dried_meat", 0.4, 1, 1], ["fresh_produce", 0.6, 1, 2],
+				["cigarettes", 0.5, 2, 8], ["batteries", 0.4, 2, 6],
+				["playing_cards", 0.2, 1, 2], ["duct_tape", 0.3, 1, 3] ] }
+		],
+		"pharmacy": [
+			{ "type": "shelf", "count": [4, 6], "rolls": [
+				["bandages", 0.9, 4, 12], ["painkillers", 0.8, 3, 8],
+				["antibiotics", 0.6, 2, 6], ["first_aid_kit", 0.5, 1, 3] ] }
+		],
+		"gunshop": [
+			{ "type": "display_case", "count": [3, 5], "rolls": [
+				["pistol_ammo", 0.8, 20, 60], ["rifle_ammo", 0.7, 20, 50],
+				["shotgun_shells", 0.6, 10, 30], ["mre", 0.4, 2, 6],
+				["flashlight", 0.3, 1, 2] ] }
+		],
+		"gas_station": [
+			{ "type": "store_shelf", "count": [2, 4], "rolls": [
+				["gasoline", 0.9, 5, 15], ["propane", 0.5, 1, 3],
+				["canned_food", 0.5, 1, 2], ["water_bottle", 0.5, 1, 2],
+				["cigarettes", 0.6, 2, 6], ["batteries", 0.4, 1, 4] ] }
+		]
+	},
+
+	"groups": {
+		"count": [7, 9],
+		"member_count": [3, 8],
+		"starter_food_days": 2.0,
+		"archetypes": [
+			{ "name": "scavengers",   "aggression": [0.30, 0.60], "hoard": 1.0, "food_target_days": 12.0 },
+			{ "name": "family",       "aggression": [0.05, 0.25], "hoard": 0.8, "food_target_days": 14.0 },
+			{ "name": "opportunists", "aggression": [0.50, 0.90], "hoard": 2.2, "food_target_days": 16.0 }
+		],
+		"name_pool": [
+			"Harper Crew", "Delgado Family", "Mill Road Survivors", "The Quarry Boys",
+			"Ash Street Collective", "The Vestals", "Kowalski Clan", "Redline Gang",
+			"The Cul-de-sac", "Northfield Neighbors", "The Bowery", "Casper's Lot"
+		]
+	},
+
+	"tuning": {
+		"food_units_per_member_day": 3.0,
+		"group_speed": 130.0,
+		"carry_per_member": 18.0,
+		"scavenge_ticks": [2, 4],
+		"trip_cooldown_ticks": [3, 18],
+		"day_start_minutes": 360,
+		"day_end_minutes": 1320,
+		"dist_score_scale": 420.0,
+		"min_trip_value": 2.5,
+		"category_value": { "food": 1.0, "medical": 1.2, "ammo": 0.15, "fuel": 0.8, "tool": 0.5, "comfort": 0.3 },
+		"desperation_fail_bump": 0.05,
+		"desperation_daily_low": 0.09,
+		"desperation_daily_relief": 0.06,
+		"low_supply_days": 3.0,
+		"high_supply_days": 9.0,
+		"raid_threshold": 0.65,
+		"raid_chance": 0.3,
+		"forced_entry_chance": 0.5,
+		"forced_entry_magnitude": 35.0,
+		"gunshot_chance": 0.12,
+		"gunshot_magnitude": 100.0,
+		"raid_noise_magnitude": 130.0,
+		"noise_decay": 0.72,
+		"noise_radius_per_magnitude": 5.0,
+		"noise_min_magnitude": 3.0,
+		"zombie_response_rate": 0.10,
+		"noise_merge_radius": 170.0,
+		"horde_form_threshold": 14.0,
+		"horde_speed": 55.0,
+		"horde_sense_radius": 650.0,
+		"horde_arrive_dist": 35.0,
+		"horde_linger_ticks": 30,
+		"horde_decay": 0.975,
+		"horde_min_size": 4.0,
+		"horde_absorb_radius": 120.0,
+		"horde_absorb_rate": 0.03,
+		"horde_merge_dist": 90.0,
+		"snapshot_interval": 0.5
+	}
+}
