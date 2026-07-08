@@ -415,7 +415,7 @@ func _host_town(db_path: String) -> void:
 		var me := get_tree().current_scene.get_node_or_null("Players/1")
 		if me != null and SimClock.world != null and SimClock.world.buildings.has(ping_id):
 			var pb: Dictionary = SimClock.world.buildings[ping_id]
-			var to_target := Vector3(pb.x, 0, pb.y) - me.global_position
+			var to_target: Vector3 = Vector3(pb.x, 0, pb.y) - me.global_position
 			me.rotation.y = atan2(-to_target.x, -to_target.z)
 		if _opts.has("show-map"):
 			get_tree().current_scene.show_map(true)
