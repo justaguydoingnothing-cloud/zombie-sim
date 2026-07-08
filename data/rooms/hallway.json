@@ -1,0 +1,10 @@
+{
+	"id": "hallway",
+	"size": null,
+	"windows": [],
+	"slots": [
+		{ "model": "lampRoundFloor", "pos": [0.35, 0.40], "rot": 0, "p": 0.5 },
+		{ "model": "rugRectangle", "pos": [1.00, 1.00], "rot": 90, "p": 0.4 },
+		{ "model": "cardboardBoxClosed", "pos": [0.35, 1.70], "rot": 25, "p": 0.3 }
+	]
+}

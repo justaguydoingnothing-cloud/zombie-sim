@@ -1,0 +1,12 @@
+{
+	"id": "kids_bedroom",
+	"size": [2, 2],
+	"windows": ["n", "e", "w", "s"],
+	"slots": [
+		{ "model": "bedBunk", "pos": [0.85, 1.10], "rot": 0, "p": 1.0 },
+		{ "model": "sideTableDrawers", "pos": [2.90, 0.30], "rot": 0, "p": 0.9 },
+		{ "model": "chair", "pos": [3.40, 2.50], "rot": 300, "p": 0.6 },
+		{ "model": "cardboardBoxOpen", "pos": [3.40, 3.40], "rot": 40, "p": 0.7 },
+		{ "model": "rugRound", "pos": [2.20, 2.80], "rot": 0, "p": 0.8 }
+	]
+}

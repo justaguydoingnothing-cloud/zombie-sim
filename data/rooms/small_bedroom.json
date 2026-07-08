@@ -1,0 +1,13 @@
+{
+	"id": "small_bedroom",
+	"size": [2, 2],
+	"windows": ["n", "e", "w", "s"],
+	"slots": [
+		{ "model": "bedSingle", "pos": [0.90, 1.15], "rot": 0, "p": 1.0 },
+		{ "model": "cabinetBed", "pos": [2.10, 0.30], "rot": 0, "p": 0.9 },
+		{ "model": "desk", "pos": [3.45, 1.80], "rot": 270, "p": 0.9 },
+		{ "model": "chairDesk", "pos": [2.85, 1.80], "rot": 90, "p": 0.8 },
+		{ "model": "bookcaseOpen", "pos": [0.45, 3.60], "rot": 180, "p": 0.7 },
+		{ "model": "cardboardBoxClosed", "pos": [3.50, 3.50], "rot": 15, "p": 0.5 }
+	]
+}

@@ -1,0 +1,18 @@
+{
+	"id": "living_room_large",
+	"size": [4, 2],
+	"windows": ["s", "w", "e"],
+	"slots": [
+		{ "model": "loungeSofa", "pos": [1.50, 3.35], "rot": 180, "p": 1.0 },
+		{ "model": "rugRectangle", "pos": [1.55, 2.30], "rot": 0, "p": 0.7 },
+		{ "model": "tableCoffee", "pos": [1.55, 2.30], "rot": 0, "p": 0.9 },
+		{ "model": "cabinetTelevision", "pos": [1.50, 0.35], "rot": 0, "p": 1.0 },
+		{ "model": "televisionModern", "pos": [1.50, 0.35], "y": 0.62, "rot": 180, "p": 0.9 },
+		{ "model": "loungeChair", "pos": [3.60, 2.90], "rot": 225, "p": 0.8 },
+		{ "model": "desk", "pos": [6.80, 0.45], "rot": 0, "p": 0.9 },
+		{ "model": "chairDesk", "pos": [6.80, 1.15], "rot": 180, "p": 0.8 },
+		{ "model": "bookcaseClosedDoors", "pos": [5.40, 0.30], "rot": 0, "p": 0.8 },
+		{ "model": "pottedPlant", "pos": [7.55, 3.55], "rot": 0, "p": 0.6 },
+		{ "model": "lampRoundFloor", "pos": [0.35, 3.50], "rot": 0, "p": 0.7 }
+	]
+}

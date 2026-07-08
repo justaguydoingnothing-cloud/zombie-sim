@@ -1,0 +1,13 @@
+{
+	"id": "main_bedroom",
+	"size": [2, 2],
+	"windows": ["n", "e", "w", "s"],
+	"slots": [
+		{ "model": "bedDouble", "pos": [1.30, 1.15], "rot": 0, "p": 1.0 },
+		{ "model": "cabinetBedDrawer", "pos": [2.65, 0.30], "rot": 0, "p": 1.0 },
+		{ "model": "lampSquareTable", "pos": [2.65, 0.30], "y": 0.53, "rot": 0, "p": 0.8 },
+		{ "model": "sideTableDrawers", "pos": [3.60, 1.60], "rot": 270, "p": 1.0 },
+		{ "model": "bookcaseClosedDoors", "pos": [3.60, 3.30], "rot": 270, "p": 0.9 },
+		{ "model": "rugRound", "pos": [1.30, 3.10], "rot": 0, "p": 0.6 }
+	]
+}

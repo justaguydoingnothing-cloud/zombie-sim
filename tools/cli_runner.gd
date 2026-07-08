@@ -42,6 +42,14 @@ func _run() -> void:
 		await _host(db_path)
 	elif _opts.has("join"):
 		await _join(_opts["join"])
+	elif _opts.has("assemble"):
+		_assemble_test(db_path, _opts["assemble"])
+	elif _opts.has("loot-test"):
+		_loot_test(db_path, int(_opts["loot-test"]))
+	elif _opts.has("host-house"):
+		await _host_house(db_path, int(_opts["host-house"]))
+	elif _opts.has("join-house"):
+		await _join_house(_opts["join-house"])
 
 
 func _quit(code: int) -> void:
@@ -71,10 +79,12 @@ func _dump_totals(db_path: String) -> void:
 	if not db.open(db_path):
 		_quit(1)
 		return
+	db.exec("CREATE TABLE IF NOT EXISTS player_inventory (player_id INTEGER NOT NULL, item_id INTEGER NOT NULL, quantity INTEGER NOT NULL, PRIMARY KEY (player_id, item_id))")
 	var totals := {}
 	for row in db.rows("SELECT i.name AS name, SUM(q.quantity) AS total FROM (" +
 			"SELECT item_id, quantity FROM container_items UNION ALL " +
-			"SELECT item_id, quantity FROM group_inventory) q " +
+			"SELECT item_id, quantity FROM group_inventory UNION ALL " +
+			"SELECT item_id, quantity FROM player_inventory) q " +
 			"JOIN item_catalog i ON i.id = q.item_id GROUP BY i.name ORDER BY i.name"):
 		totals[row.name] = int(row.total)
 	db.close()
@@ -87,11 +97,13 @@ func _dump_hash(db_path: String) -> void:
 	if not db.open(db_path):
 		_quit(1)
 		return
+	db.exec("CREATE TABLE IF NOT EXISTS player_inventory (player_id INTEGER NOT NULL, item_id INTEGER NOT NULL, quantity INTEGER NOT NULL, PRIMARY KEY (player_id, item_id))")
 	var table_order := {
 		"world_state": "id", "regions": "id", "buildings": "id", "containers": "id",
 		"item_catalog": "id", "container_items": "container_id, item_id",
 		"npc_groups": "id", "group_inventory": "group_id, item_id",
 		"noise_events": "id", "hordes": "id", "event_log": "id",
+		"player_inventory": "player_id, item_id",
 	}
 	var ctx := HashingContext.new()
 	ctx.start(HashingContext.HASH_SHA256)
@@ -162,6 +174,178 @@ func _join(ip: String) -> void:
 	var ok: bool = stats.static_buildings > 0 and stats.snapshots >= 2 and stats.last_tick > stats.first_tick
 	stats.ok = ok
 	print(JSON.stringify(stats))
+	_quit(0 if ok else 1)
+
+
+# ------------------------------------------------------- milestone 2 modes
+
+## --assemble=ID[,ID...]: assemble each building twice headless, print plan,
+## scenario, geometry hash, container bindings, validation issues. Exit 0 only
+## if every assembly validates clean and reassembly is bit-identical.
+func _assemble_test(db_path: String, ids_csv: String) -> void:
+	if not SimClock.load_world(db_path):
+		_quit(1)
+		return
+	SimClock.set_speed(SimClock.Speed.PAUSED)
+	var assembler := BuildingAssembler.new()
+	var all_ok := true
+	for id_text in ids_csv.split(","):
+		var building_id := int(id_text)
+		var manifest := SimClock.world.assembly_manifest(building_id)
+		if manifest.is_empty():
+			print(JSON.stringify({ "id": building_id, "error": "no such building" }))
+			all_ok = false
+			continue
+		var first := assembler.assemble(manifest)
+		var second := assembler.assemble(manifest)
+		var identical: bool = first.report.hash == second.report.hash
+		print(JSON.stringify({ "id": building_id, "plan": first.report.plan_id,
+			"scenario": first.report.scenario, "modules": first.report.modules.size(),
+			"hash": first.report.hash, "identical_reassembly": identical,
+			"containers": first.report.containers, "issues": first.report.issues,
+			"spawn": [first.report.spawn_point.x, first.report.spawn_point.z] }))
+		if not identical or not first.report.issues.is_empty():
+			all_ok = false
+		first.root.free()
+		second.root.free()
+	SimClock.world = null  # nothing changed; discard without rewriting the db
+	_quit(0 if all_ok else 1)
+
+
+## --loot-test=BUILDING_ID: exercises the host-side take path directly (the
+## same SimWorld API the RPCs call): normal take, second take, an oversized
+## take that hits the carry ceiling, and a take when full. Saves the world.
+func _loot_test(db_path: String, building_id: int) -> void:
+	if not SimClock.load_world(db_path):
+		_quit(1)
+		return
+	SimClock.set_speed(SimClock.Speed.PAUSED)
+	var world := SimClock.world
+	if not world.buildings.has(building_id):
+		print(JSON.stringify({ "error": "no such building" }))
+		_quit(1)
+		return
+	var container_id := -1
+	for cid in world.buildings[building_id].container_ids:
+		if not world.containers[cid].items.is_empty():
+			container_id = cid
+			break
+	if container_id == -1:
+		print(JSON.stringify({ "error": "building has no stocked container" }))
+		_quit(2)
+		return
+	var before := world.container_contents(container_id)
+	var takes := []
+	takes.append(world.player_take(1, container_id, int(before[0][0]), 2))
+	if before.size() > 1:
+		takes.append(world.player_take(1, container_id, int(before[1][0]), 1))
+	takes.append(world.player_take(1, container_id, int(before[0][0]), 100000))
+	takes.append(world.player_take(1, container_id, int(before[0][0]), 100000))
+	print(JSON.stringify({ "building": building_id, "container": container_id, "before": before,
+		"takes": takes, "inventory": world.player_inventory_listing(1),
+		"carry": world.player_carry_weight(1) }))
+	_quit(0 if _flush_and_close() else 1)
+
+
+## --host-house=BUILDING_ID [--bot] [--quit-after=S] [--screenshot=P --after=S]
+func _host_house(db_path: String, building_id: int) -> void:
+	if not SimClock.load_world(db_path):
+		_quit(1)
+		return
+	if building_id <= 0:
+		for bid in SimClock.world.buildings:
+			var b: Dictionary = SimClock.world.buildings[bid]
+			if b.type == "house" and b.container_ids.size() >= 3:
+				building_id = bid
+				break
+	Net.bot_mode = _opts.has("bot")
+	if Net.host_house(building_id) != OK:
+		_quit(1)
+		return
+	get_tree().change_scene_to_file("res://scenes/house_test.tscn")
+	SimClock.set_speed(SimClock.Speed.NORMAL)
+	if _opts.has("inside"):
+		# Teleport the host player into the living room (cell 2,2 in every
+		# plan) for interior evidence shots.
+		await get_tree().create_timer(2.0).timeout
+		var player := get_tree().current_scene.get_node_or_null("Players/1")
+		if player != null:
+			player.position = Vector3(5.0, 0.3, 5.2)
+			player.rotation.y = deg_to_rad(float(_opts.get("face", "0")))
+	if _opts.has("screenshot"):
+		await _take_screenshot(float(_opts.get("after", "6")), _opts["screenshot"])
+	if _opts.has("quit-after"):
+		var deadline := Time.get_ticks_msec() + int(float(_opts["quit-after"]) * 1000.0)
+		while Time.get_ticks_msec() < deadline:
+			await get_tree().create_timer(4.0).timeout
+			var body := get_tree().current_scene.get_node_or_null("Players/1")
+			if body != null:
+				print("CliRunner: host body at (%.2f, %.2f, %.2f)" %
+					[body.global_position.x, body.global_position.y, body.global_position.z])
+		print("CliRunner: house host shutting down at tick %d" % SimClock.world.current_tick)
+		_quit(0 if _flush_and_close() else 1)
+
+
+## --join-house=IP [--screenshot=P --after=S]: join a house session, confirm
+## the manifest/assembly, watch the host body move, loot one container, report.
+func _join_house(ip: String) -> void:
+	var stats := { "manifest": false, "scene": "", "own_player": false,
+		"remote_players": 0, "saw_host_move": false, "loot": {} }
+	Net.join(ip)
+	var waited := 0.0
+	while Net.house_manifest.is_empty() and waited < 12.0:
+		await get_tree().create_timer(0.4).timeout
+		waited += 0.4
+	stats.manifest = not Net.house_manifest.is_empty()
+	if not stats.manifest:
+		print(JSON.stringify(stats))
+		_quit(2)
+		return
+	await get_tree().create_timer(3.0).timeout
+
+	var scene := get_tree().current_scene
+	stats.scene = scene.name
+	var host_pos_before := Vector3.ZERO
+	var players := scene.get_node_or_null("Players")
+	if players != null:
+		stats.own_player = players.has_node(str(multiplayer.get_unique_id()))
+		for child in players.get_children():
+			if child.name != str(multiplayer.get_unique_id()):
+				stats.remote_players += 1
+		if players.has_node("1"):
+			host_pos_before = players.get_node("1").global_position
+	await get_tree().create_timer(4.0).timeout
+	if players != null and players.has_node("1"):
+		var host_pos_after: Vector3 = players.get_node("1").global_position
+		stats.host_pos = [snappedf(host_pos_before.x, 0.01), snappedf(host_pos_before.z, 0.01),
+			snappedf(host_pos_after.x, 0.01), snappedf(host_pos_after.z, 0.01)]
+		stats.saw_host_move = host_pos_after.distance_to(host_pos_before) > 0.5
+
+	# Loot through the real client RPC path: open containers until one has
+	# stock, then take one item.
+	for entry in Net.house_manifest.containers:
+		Net.request_open_container(int(entry[0]))
+		var opened = await Net.loot_opened
+		var contents: Array = opened[2]
+		if contents.is_empty():
+			continue
+		Net.request_take(int(entry[0]), int(contents[0][0]), 1)
+		stats.loot = await Net.loot_update
+		break
+
+	# Door round-trip: request a toggle, confirm the host broadcasts it back.
+	Net.request_toggle_door(0)
+	var toggled = await Net.door_toggled
+	stats.door_toggle = { "door": toggled[0], "open": toggled[1] }
+
+	if _opts.has("screenshot"):
+		# Face the lawn where the bot host walks its circle.
+		var own := players.get_node_or_null(str(multiplayer.get_unique_id())) if players != null else null
+		if own != null:
+			own.rotation.y = deg_to_rad(float(_opts.get("face", "180")))
+		await _take_screenshot(float(_opts.get("after", "1")), _opts["screenshot"])
+	print(JSON.stringify(stats))
+	var ok: bool = stats.manifest and stats.saw_host_move and stats.loot.get("ok", false)
 	_quit(0 if ok else 1)
 
 

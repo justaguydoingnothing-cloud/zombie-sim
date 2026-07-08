@@ -1,0 +1,12 @@
+{
+	"id": "bathroom",
+	"size": [1, 1],
+	"windows": [],
+	"slots": [
+		{ "model": "toilet", "pos": [0.50, 0.45], "rot": 0, "p": 1.0 },
+		{ "model": "bathroomSink", "pos": [1.55, 0.25], "rot": 0, "p": 1.0 },
+		{ "model": "bathroomCabinet", "pos": [1.55, 0.15], "y": 1.65, "rot": 0, "p": 1.0, "role": "bathroom_cabinet" },
+		{ "model": "bathtub", "pos": [1.00, 1.55], "rot": 0, "p": 0.8 },
+		{ "model": "trashcan", "pos": [0.25, 1.20], "rot": 0, "p": 0.5 }
+	]
+}

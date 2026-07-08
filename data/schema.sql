@@ -1,6 +1,8 @@
 -- World database schema.
 -- One .db file is one complete world. WorldGenerator creates it, the running
 -- sim loads it fully into memory and flushes back on save/quit.
+-- Milestone 2 adds player_inventory (see bottom); SimWorld.load_from_db also
+-- creates it on the fly so Milestone 1 worlds stay loadable.
 -- Determinism contract: every dynamic value the sim reads must round-trip
 -- through this schema exactly (including rng_state and id counters), so a
 -- saved world resumes tick-for-tick identically.
@@ -117,3 +119,13 @@ CREATE TABLE event_log (
 CREATE INDEX idx_buildings_region ON buildings(region_id);
 CREATE INDEX idx_containers_building ON containers(building_id);
 CREATE INDEX idx_event_log_tick ON event_log(tick);
+
+-- Player inventories (Milestone 2). The player is just another party moving
+-- items around the same finite pool. player_id 1 is the host player; clients
+-- use their session peer id until persistent identity arrives later.
+CREATE TABLE IF NOT EXISTS player_inventory (
+    player_id INTEGER NOT NULL,
+    item_id   INTEGER NOT NULL REFERENCES item_catalog(id),
+    quantity  INTEGER NOT NULL,
+    PRIMARY KEY (player_id, item_id)
+);

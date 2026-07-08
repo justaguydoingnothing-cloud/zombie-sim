@@ -1,7 +1,10 @@
-# DESIGN.md — Milestone 1: Headless World Simulation
+# DESIGN.md
 
 Architectural decisions made during implementation, recorded as they were made.
-This document is the "why"; the code is the "what".
+This document is the "why"; the code is the "what". Milestone 1 sections
+first, Milestone 2 ("a body in the world") at the bottom.
+
+# Milestone 1: Headless World Simulation
 
 ## The one law
 
@@ -155,3 +158,102 @@ throwaway-grade chrome, not game UI.
   carries ~300 MB of iOS/static libs; other platforms can be re-added from the
   release when needed). This is code, not an asset, so it lives outside the
   ASSETS.md regime; its MIT license file is kept next to the binaries.
+
+# Milestone 2: A Body in the World
+
+## The law, extended
+
+The host-authoritative rule survives contact with a physical player. The
+player controller runs on whichever machine owns it (client-authoritative
+movement), but **every world-state interaction is a request to the host**:
+open-container and take-item RPCs are validated and executed inside
+`SimWorld.player_take` / `container_contents` on the host, results replicate
+back, and no client path can write to the database. The host's own UI calls
+the same SimWorld methods directly — one write path, two transports, exactly
+like the debug map's inspect flow.
+
+Player actions mutate state outside `advance_tick` and consume no rng, so
+they are external inputs like a client joining: the sim's tick-for-tick
+determinism contract is untouched. `player_inventory` joined the conservation
+check; the item pool is still exactly conserved across containers + groups +
+players.
+
+## THE GRID LAW (module conventions — binding for all future kits)
+
+- 1 Godot unit = 1 meter.
+- Every Kenney kit piece imports with `nodes/root_scale = 2.0` (both kits used
+  so far are authored at half scale; the probe tool `tools/asset_probe.gd`
+  prints real AABBs — decide from numbers, not eyeballs).
+- One module cell = **2.0 m × 2.0 m**. Cell (cx, cy) covers x∈[2cx, 2cx+2],
+  z∈[2cy, 2cy+2]. Walls are 2.0 wide × 2.579 tall × 0.1 thick, origin at the
+  min-x end, body spanning +X with thickness on −Z (Kenney's convention);
+  walls sit centered on cell edges, corners resolve by 0.1×0.1 overlap.
+- Floor-tile tops define y=0 (the building root sits at −0.1) so the house
+  meets the terrain with no step.
+- Doorway opening is 0.972 m wide × 2.02 m tall; doorway leaves nest into
+  `wallDoorway` at local x = 0.514.
+- A few Kenney models are off-scale relative to their own kit (toilet,
+  bathtub); `ModuleLibrary.MODEL_SCALE` carries per-model corrections.
+
+## Room templates and the assembler
+
+Templates are **data** (`data/rooms/*.json`): grid size, furniture/container
+slots (footprint-center position, rotation, presence probability, optional
+container role), and which walls may take windows. Floor plans are data too
+(`data/floor_plans.json`): hand-defined room rects that must tile the
+footprint exactly, plus door edges. The assembler
+(`world/building_assembler.gd`) derives everything else from an RNG seeded by
+(world_seed, building_id) — same building id, same house, on host and client,
+verified by sorted-module-list SHA256 in the acceptance pass.
+
+Container binding: each database container row binds to exactly one physical
+prop via slot roles (pantry → kitchen drawer unit, bathroom_cabinet → mirror
+cabinet, garage → storage box). Role slots ignore presence probability — a
+db row must always have a body. If the rolled plan lacks the matching room,
+the container falls back to a storage box in the hallway. Unbound "container-
+looking" furniture is plain dressing, deliberately not interactable — the
+only openable things are real database rows.
+
+Scenarios (intact/evacuated/barricaded/looted) are a dressing modifier pass:
+door start-states, plank props over windows, clutter boxes, disturbance
+jitter. Lesson learned: **clamp after jitter** — early versions shoved beds
+through walls; now disturbance scales down with footprint size and every
+piece clamps its rotated footprint into the room (validation still checks).
+Dressing that can't fit a room is skipped; only role-bound pieces force-place.
+
+Validation is part of assembly, not a separate tool: floor-tile count, one
+wall-family module per boundary edge, plan doors on real edges, BFS
+reachability of every room from outside, furniture bounds. `--assemble`
+fails CI-style on any issue.
+
+## Camera architecture
+
+The controller is a body with a `Head` attachment point. The first-person rig
+(`camera_rig_first_person.gd`) is one mount on that head;
+`camera_rig_third_person.gd` is a stubbed slot documenting the contract.
+Nothing outside the rig touches the Camera3D.
+
+## Multiplayer lessons (hard-won, keep for every future spawn system)
+
+- **Don't use MultiplayerSpawner across scene loads.** Its auto-sync races
+  clients that are still assembling the scene. Spawning is explicit RPC gated
+  on a client-ready handshake (`Net.client_house_ready`).
+- **Never let a MultiplayerSynchronizer send toward a peer that hasn't loaded
+  the node's path.** The failed resolution poisons the scene cache and the
+  pairing never recovers (observed: one initial state, then frozen forever).
+  Synchronizers start `public_visibility = false` and get per-peer visibility
+  from `Net.ready_peers`, which the host broadcasts on every ready handshake.
+- **Code-built `SceneReplicationConfig.add_property` defaults to spawn-only**;
+  call `property_set_replication_mode(..., REPLICATION_MODE_ALWAYS)` for
+  watched properties.
+
+Player identity is peer id (host = 1) for now; persistent identity is a later
+milestone, noted in the schema comment on `player_inventory`.
+
+## Asset pipeline
+
+Kenney's Furniture Kit covered modules *and* furniture; the Survival Kit
+covered planks/crates. No Quaternius needed this milestone (it stays the
+designated gap-filler). Only the ~57 models this milestone needs are imported
+— never whole packs — and each has its ASSETS.md line. Collisions are
+AABB-derived boxes, not trimeshes; rugs and plants get none.

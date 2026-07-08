@@ -1,0 +1,70 @@
+{
+	"plans": [
+		{
+			"id": "bungalow_a",
+			"size": [6, 4],
+			"rooms": [
+				{ "template": "kitchen",       "rect": [0, 0, 3, 2] },
+				{ "template": "living_room",   "rect": [0, 2, 3, 2] },
+				{ "template": "bathroom",      "rect": [3, 0, 1, 1] },
+				{ "template": "hallway",       "rect": [3, 1, 1, 3] },
+				{ "template": "main_bedroom",  "rect": [4, 0, 2, 2] },
+				{ "template": "small_bedroom", "rect": [4, 2, 2, 2] }
+			],
+			"doors": [
+				{ "a": "hallway",       "b": null,            "edge": ["h", 3, 4], "kind": "front" },
+				{ "a": "kitchen",       "b": null,            "edge": ["h", 1, 0], "kind": "back" },
+				{ "a": "hallway",       "b": "living_room",   "edge": ["v", 3, 2], "kind": "wide" },
+				{ "a": "hallway",       "b": "kitchen",       "edge": ["v", 3, 1], "kind": "door" },
+				{ "a": "hallway",       "b": "bathroom",      "edge": ["h", 3, 1], "kind": "door" },
+				{ "a": "hallway",       "b": "small_bedroom", "edge": ["v", 4, 2], "kind": "door" },
+				{ "a": "hallway",       "b": "main_bedroom",  "edge": ["v", 4, 1], "kind": "door" }
+			]
+		},
+		{
+			"id": "bungalow_garage",
+			"size": [7, 4],
+			"rooms": [
+				{ "template": "garage",            "rect": [0, 0, 2, 2] },
+				{ "template": "kitchen_small",     "rect": [2, 0, 2, 2] },
+				{ "template": "living_room_large", "rect": [0, 2, 4, 2] },
+				{ "template": "bathroom",          "rect": [4, 0, 1, 1] },
+				{ "template": "hallway",           "rect": [4, 1, 1, 3] },
+				{ "template": "main_bedroom",      "rect": [5, 0, 2, 2] },
+				{ "template": "small_bedroom",     "rect": [5, 2, 2, 2] }
+			],
+			"doors": [
+				{ "a": "hallway",           "b": null,                "edge": ["h", 4, 4], "kind": "front" },
+				{ "a": "kitchen_small",     "b": null,                "edge": ["h", 3, 0], "kind": "back" },
+				{ "a": "garage",            "b": null,                "edge": ["h", 0, 0], "kind": "wide" },
+				{ "a": "garage",            "b": "kitchen_small",     "edge": ["v", 2, 1], "kind": "door" },
+				{ "a": "kitchen_small",     "b": "hallway",           "edge": ["v", 4, 1], "kind": "door" },
+				{ "a": "living_room_large", "b": "hallway",           "edge": ["v", 4, 2], "kind": "wide" },
+				{ "a": "bathroom",          "b": "hallway",           "edge": ["h", 4, 1], "kind": "door" },
+				{ "a": "main_bedroom",      "b": "hallway",           "edge": ["v", 5, 1], "kind": "door" },
+				{ "a": "small_bedroom",     "b": "hallway",           "edge": ["v", 5, 2], "kind": "door" }
+			]
+		},
+		{
+			"id": "cottage",
+			"size": [5, 4],
+			"rooms": [
+				{ "template": "kitchen_small", "rect": [0, 0, 2, 2] },
+				{ "template": "bathroom",      "rect": [2, 0, 1, 1] },
+				{ "template": "hallway",       "rect": [2, 1, 1, 1] },
+				{ "template": "living_room",   "rect": [0, 2, 3, 2] },
+				{ "template": "small_bedroom", "rect": [3, 0, 2, 2] },
+				{ "template": "kids_bedroom",  "rect": [3, 2, 2, 2] }
+			],
+			"doors": [
+				{ "a": "living_room",   "b": null,            "edge": ["h", 1, 4], "kind": "front" },
+				{ "a": "kitchen_small", "b": null,            "edge": ["h", 0, 0], "kind": "back" },
+				{ "a": "kitchen_small", "b": "hallway",       "edge": ["v", 2, 1], "kind": "door" },
+				{ "a": "bathroom",      "b": "hallway",       "edge": ["h", 2, 1], "kind": "door" },
+				{ "a": "living_room",   "b": "hallway",       "edge": ["h", 2, 2], "kind": "wide" },
+				{ "a": "small_bedroom", "b": "hallway",       "edge": ["v", 3, 1], "kind": "door" },
+				{ "a": "kids_bedroom",  "b": "living_room",   "edge": ["v", 3, 2], "kind": "door" }
+			]
+		}
+	]
+}

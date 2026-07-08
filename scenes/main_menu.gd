@@ -4,6 +4,7 @@ extends Control
 
 var _ip_edit: LineEdit
 var _seed_edit: LineEdit
+var _building_edit: LineEdit
 var _new_world_check: CheckBox
 var _status: Label
 
@@ -64,6 +65,19 @@ func _ready() -> void:
 
 	panel.add_child(HSeparator.new())
 
+	var house_row := HBoxContainer.new()
+	panel.add_child(house_row)
+	_building_edit = LineEdit.new()
+	_building_edit.placeholder_text = "building id (blank = pick a house)"
+	_building_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	house_row.add_child(_building_edit)
+	var house_button := Button.new()
+	house_button.text = "Host House"
+	house_button.pressed.connect(_on_host_house_pressed)
+	house_row.add_child(house_button)
+
+	panel.add_child(HSeparator.new())
+
 	var quit_button := Button.new()
 	quit_button.text = "Quit"
 	quit_button.pressed.connect(func(): get_tree().quit())
@@ -75,6 +89,7 @@ func _ready() -> void:
 	panel.add_child(_status)
 
 	Net.join_succeeded.connect(_on_join_succeeded)
+	Net.manifest_received.connect(func(): get_tree().change_scene_to_file("res://scenes/house_test.tscn"))
 	Net.join_failed.connect(func(reason): _status.text = reason)
 
 
@@ -97,6 +112,39 @@ func _on_host_pressed() -> void:
 		SimClock.close_world()
 		return
 	get_tree().change_scene_to_file("res://scenes/debug_map.tscn")
+
+
+func _on_host_house_pressed() -> void:
+	var db_path := SimClock.DEFAULT_WORLD_PATH
+	var world_exists := FileAccess.file_exists(ProjectSettings.globalize_path(db_path))
+	var loaded: bool
+	if _new_world_check.button_pressed or not world_exists:
+		var seed_value := int(_seed_edit.text) if _seed_edit.text.is_valid_int() else randi()
+		_status.text = "Generating world..."
+		loaded = SimClock.start_new_world(db_path, seed_value)
+	else:
+		loaded = SimClock.load_world(db_path)
+	if not loaded:
+		_status.text = "Failed to create/load world (see log)."
+		return
+	var building_id := int(_building_edit.text) if _building_edit.text.is_valid_int() else _pick_house()
+	if Net.host_house(building_id) != OK:
+		_status.text = "Failed to host house (bad building id or port in use)."
+		SimClock.close_world()
+		return
+	get_tree().change_scene_to_file("res://scenes/house_test.tscn")
+
+
+## Default demo house: the residential house with the most containers.
+func _pick_house() -> int:
+	var best_id := -1
+	var best_containers := -1
+	for building_id in SimClock.world.buildings:
+		var b: Dictionary = SimClock.world.buildings[building_id]
+		if b.type == "house" and b.container_ids.size() > best_containers:
+			best_id = building_id
+			best_containers = b.container_ids.size()
+	return best_id
 
 
 func _on_join_pressed() -> void:

@@ -32,6 +32,8 @@ var groups := {}          # group_id -> full mutable group dict incl. inventory:
 var noise_events: Array = []   # [{id, x, y, magnitude, initial_mag, tick_created, drifters}]
 var hordes := {}          # horde_id -> {x, y, size, target_x, target_y, has_target, ticks_since_stimulus}
 
+var player_inventories := {}   # player_id -> {item_id: qty} — players drain the same pool
+
 var pending_log: Array = []    # event rows not yet flushed: {tick, event_type, message, data}
 var log_seq := 0               # total events ever logged (db rows + pending)
 
@@ -221,6 +223,15 @@ func load_from_db(p_db_path: String) -> bool:
 			"target_y": float(row.target_y) if row.target_y != null else 0.0,
 			"has_target": int(row.has_target) == 1, "ticks_since_stimulus": int(row.ticks_since_stimulus) }
 
+	# Milestone 1 worlds predate this table; create it so they stay loadable.
+	db.exec("CREATE TABLE IF NOT EXISTS player_inventory (player_id INTEGER NOT NULL, item_id INTEGER NOT NULL REFERENCES item_catalog(id), quantity INTEGER NOT NULL, PRIMARY KEY (player_id, item_id))")
+	player_inventories.clear()
+	for row in db.rows("SELECT * FROM player_inventory ORDER BY player_id, item_id"):
+		var pid := int(row.player_id)
+		if not player_inventories.has(pid):
+			player_inventories[pid] = {}
+		player_inventories[pid][int(row.item_id)] = int(row.quantity)
+
 	log_seq = int(db.scalar("SELECT COUNT(*) FROM event_log", [], 0))
 	pending_log.clear()
 	db.close()
@@ -273,6 +284,12 @@ func flush_to_db() -> bool:
 			[horde_id, h.x, h.y, h.size,
 			h.target_x if h.has_target else null, h.target_y if h.has_target else null,
 			1 if h.has_target else 0, h.ticks_since_stimulus])
+
+	db.exec("DELETE FROM player_inventory")
+	for player_id in player_inventories:
+		for item_id in player_inventories[player_id]:
+			db.exec("INSERT INTO player_inventory (player_id, item_id, quantity) VALUES (?, ?, ?)",
+				[player_id, item_id, player_inventories[player_id][item_id]])
 
 	for entry in pending_log:
 		db.exec("INSERT INTO event_log (id, tick, event_type, message, data) VALUES (?, ?, ?, ?, ?)",
@@ -344,6 +361,103 @@ func snapshot() -> Dictionary:
 		"fullness": fullness, "groups": group_list, "hordes": horde_list, "noises": noise_list,
 		"log": log_tail,
 		"zombies": [snappedf(ambient, 0.1), snappedf(horde_total, 0.1), snappedf(drifting, 0.1)],
+	}
+
+
+# ------------------------------------------------- player interaction (host)
+# The physical world's only write path. Called on the host — directly by the
+# host's own UI, via validated RPC for clients (see NetworkManager). Nothing
+# here touches the database; state lives in memory like everything else and
+# persists on flush. No rng is consumed, so the sim's determinism contract
+# is untouched by player actions (they are external inputs, like joining).
+
+func player_inventory(player_id: int) -> Dictionary:
+	if not player_inventories.has(player_id):
+		player_inventories[player_id] = {}
+	return player_inventories[player_id]
+
+
+func player_carry_weight(player_id: int) -> float:
+	return inventory_weight(player_inventory(player_id))
+
+
+## Live contents of a container, shaped for the loot UI:
+## [[item_id, name, qty, unit_weight], ...] in item-id order.
+func container_contents(container_id: int) -> Array:
+	if not containers.has(container_id):
+		return []
+	var contents: Dictionary = containers[container_id].items
+	var ids := contents.keys()
+	ids.sort()
+	var result := []
+	for item_id in ids:
+		result.append([item_id, items[item_id].name, contents[item_id], items[item_id].weight])
+	return result
+
+
+## Host-validated take. Decrements the same container_items the scavenger
+## groups drain, credits the player, logs it. Returns the outcome plus fresh
+## contents/weight so the caller can update UI atomically.
+func player_take(player_id: int, container_id: int, item_id: int, qty: int) -> Dictionary:
+	var result := { "ok": false, "reason": "", "taken": 0, "container_id": container_id,
+		"contents": [], "carry": 0.0, "carry_max": float(p("player_carry_weight")) }
+	if not containers.has(container_id):
+		result.reason = "No such container."
+		return result
+	var contents: Dictionary = containers[container_id].items
+	if not items.has(item_id) or contents.get(item_id, 0) <= 0:
+		result.reason = "Nothing like that in there."
+		result.contents = container_contents(container_id)
+		result.carry = player_carry_weight(player_id)
+		return result
+
+	var inv := player_inventory(player_id)
+	var unit_weight: float = items[item_id].weight
+	var room: int = int((result.carry_max - inventory_weight(inv)) / maxf(0.01, unit_weight))
+	if room <= 0:
+		result.reason = "Too heavy — you can't carry any more."
+		result.contents = container_contents(container_id)
+		result.carry = player_carry_weight(player_id)
+		return result
+
+	var moved := transfer_item(contents, inv, item_id, mini(qty, room))
+	result.ok = moved > 0
+	result.taken = moved
+	if moved == room and moved < qty and contents.get(item_id, 0) > 0:
+		result.reason = "Carried what you could — too heavy to take the rest."
+	var building_id: int = containers[container_id].building_id
+	log_event("loot", "Survivor %d took %dx %s from %s %d (building %d)." %
+		[player_id, moved, items[item_id].name, containers[container_id].type, container_id, building_id],
+		{ "player": player_id, "container": container_id, "item": item_id, "qty": moved })
+	result.contents = container_contents(container_id)
+	result.carry = player_carry_weight(player_id)
+	return result
+
+
+## Player inventory shaped for UI: [[item_id, name, qty, unit_weight], ...].
+func player_inventory_listing(player_id: int) -> Array:
+	var inv := player_inventory(player_id)
+	var ids := inv.keys()
+	ids.sort()
+	var result := []
+	for item_id in ids:
+		result.append([item_id, items[item_id].name, inv[item_id], items[item_id].weight])
+	return result
+
+
+## Everything a client needs to assemble building `building_id` physically.
+## Deterministic input to BuildingAssembler on host and client alike.
+func assembly_manifest(building_id: int) -> Dictionary:
+	if not buildings.has(building_id):
+		return {}
+	var b: Dictionary = buildings[building_id]
+	var container_list := []
+	for container_id in b.container_ids:
+		container_list.append([container_id, containers[container_id].type])
+	return {
+		"building_id": building_id, "world_seed": world_seed,
+		"building_type": b.type, "region_kind": regions[b.region_id].kind,
+		"containers": container_list,
 	}
 
 

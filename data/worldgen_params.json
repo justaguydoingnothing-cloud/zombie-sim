@@ -118,6 +118,7 @@
 		"horde_absorb_radius": 120.0,
 		"horde_absorb_rate": 0.03,
 		"horde_merge_dist": 90.0,
-		"snapshot_interval": 0.5
+		"snapshot_interval": 0.5,
+		"player_carry_weight": 40.0
 	}
 }

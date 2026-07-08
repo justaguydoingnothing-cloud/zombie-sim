@@ -1,0 +1,15 @@
+{
+	"id": "garage",
+	"size": [2, 2],
+	"windows": [],
+	"slots": [
+		{ "model": "box-large", "pos": [0.60, 0.55], "rot": 10, "p": 1.0, "role": "garage" },
+		{ "model": "box", "pos": [1.45, 0.45], "rot": 340, "p": 0.8 },
+		{ "model": "box-open", "pos": [0.55, 1.35], "rot": 65, "p": 0.6 },
+		{ "model": "washer", "pos": [2.60, 0.35], "rot": 0, "p": 0.9 },
+		{ "model": "dryer", "pos": [3.35, 0.35], "rot": 0, "p": 0.8 },
+		{ "model": "barrel", "pos": [3.60, 1.40], "rot": 0, "p": 0.7 },
+		{ "model": "resource-planks", "pos": [1.10, 3.35], "rot": 75, "p": 0.5 },
+		{ "model": "chest", "pos": [3.45, 3.45], "rot": 320, "p": 0.4 }
+	]
+}
