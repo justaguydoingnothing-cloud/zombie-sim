@@ -34,6 +34,9 @@ const MODELS := {
 	"bookcaseClosedDoors": "res://assets/kenney_furniture/bookcaseClosedDoors.glb",
 	"bookcaseOpen": "res://assets/kenney_furniture/bookcaseOpen.glb",
 	"books": "res://assets/kenney_furniture/books.glb",
+	"kitchenBar": "res://assets/kenney_furniture/kitchenBar.glb",
+	"kitchenBarEnd": "res://assets/kenney_furniture/kitchenBarEnd.glb",
+	"bookcaseClosedWide": "res://assets/kenney_furniture/bookcaseClosedWide.glb",
 	"kitchenCabinet": "res://assets/kenney_furniture/kitchenCabinet.glb",
 	"kitchenCabinetDrawer": "res://assets/kenney_furniture/kitchenCabinetDrawer.glb",
 	"kitchenCabinetUpper": "res://assets/kenney_furniture/kitchenCabinetUpper.glb",
@@ -83,6 +86,15 @@ const NO_COLLISION := ["rugRectangle", "rugRound", "books", "pottedPlant"]
 
 static var _scene_cache := {}
 static var _aabb_cache := {}
+
+
+## Loads every model scene and caches every AABB up front. Called at scene
+## load so streaming's per-frame budget never pays disk-load costs — the
+## first building assembled after a cold start would otherwise blow the
+## frame budget by an order of magnitude on GLB loads.
+static func warm_cache() -> void:
+	for model_name in MODELS:
+		local_aabb(model_name)
 
 
 static func instantiate(model_name: String) -> Node3D:

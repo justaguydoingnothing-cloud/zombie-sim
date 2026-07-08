@@ -3,7 +3,8 @@ extends Node3D
 ## players, shared loot. Host and client both assemble the house locally from
 ## the same manifest (deterministic); only interaction results replicate.
 
-var _doors := {}          # door_id -> Interactable
+var _doors := {}          # door_index -> Interactable
+var _building_id := -1
 var _spawn_point := Vector3(0, 0.2, 6)
 var _spawn_count := 0
 var _players: Node3D
@@ -32,17 +33,17 @@ func _ready() -> void:
 	print("HouseTest: assembled building %d plan=%s scenario=%s modules=%d issues=%s" %
 		[report.building_id, report.plan_id, report.scenario, report.modules.size(), str(report.issues)])
 
+	_building_id = int(report.building_id)
 	Net.door_toggled.connect(_on_door_toggled)
 	if Net.is_authority():
-		Net.register_door_states(report.doors)
-		Net.client_house_ready.connect(_on_client_ready)
+		Net.client_scene_ready.connect(_on_client_ready)
 		multiplayer.peer_disconnected.connect(_despawn_player)
 		_spawn_player(1)
 	else:
-		# Apply the host's current door states (scenario + any runtime toggles).
-		for door_id in Net.door_states:
-			_on_door_toggled(int(door_id), Net.door_states[door_id])
-		Net.notify_house_ready()
+		# Door states arrived inside the manifest (database overrides applied
+		# by the assembler); just announce readiness for spawn + door sync.
+		Net.notify_scene_ready()
+		Net.notify_building_ready(_building_id)
 		Net.join_failed.connect(func(_reason): _leave())
 
 
@@ -92,9 +93,9 @@ func _rpc_despawn_player(peer_id: int) -> void:
 		_players.get_node(str(peer_id)).queue_free()
 
 
-func _on_door_toggled(door_id: int, open: bool) -> void:
-	if _doors.has(door_id):
-		BuildingAssembler.apply_door_state(_doors[door_id], open)
+func _on_door_toggled(building_id: int, door_index: int, open: bool) -> void:
+	if building_id == _building_id and _doors.has(door_index):
+		BuildingAssembler.apply_door_state(_doors[door_index], open)
 
 
 func _unhandled_input(event: InputEvent) -> void:

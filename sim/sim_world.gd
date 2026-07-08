@@ -33,6 +33,7 @@ var noise_events: Array = []   # [{id, x, y, magnitude, initial_mag, tick_create
 var hordes := {}          # horde_id -> {x, y, size, target_x, target_y, has_target, ticks_since_stimulus}
 
 var player_inventories := {}   # player_id -> {item_id: qty} — players drain the same pool
+var door_states := {}          # building_id -> {door_index: open} — only doors ever touched
 
 var pending_log: Array = []    # event rows not yet flushed: {tick, event_type, message, data}
 var log_seq := 0               # total events ever logged (db rows + pending)
@@ -232,6 +233,14 @@ func load_from_db(p_db_path: String) -> bool:
 			player_inventories[pid] = {}
 		player_inventories[pid][int(row.item_id)] = int(row.quantity)
 
+	db.exec("CREATE TABLE IF NOT EXISTS door_states (building_id INTEGER NOT NULL REFERENCES buildings(id), door_index INTEGER NOT NULL, open INTEGER NOT NULL, PRIMARY KEY (building_id, door_index))")
+	door_states.clear()
+	for row in db.rows("SELECT * FROM door_states ORDER BY building_id, door_index"):
+		var bid := int(row.building_id)
+		if not door_states.has(bid):
+			door_states[bid] = {}
+		door_states[bid][int(row.door_index)] = int(row.open) == 1
+
 	log_seq = int(db.scalar("SELECT COUNT(*) FROM event_log", [], 0))
 	pending_log.clear()
 	db.close()
@@ -290,6 +299,12 @@ func flush_to_db() -> bool:
 		for item_id in player_inventories[player_id]:
 			db.exec("INSERT INTO player_inventory (player_id, item_id, quantity) VALUES (?, ?, ?)",
 				[player_id, item_id, player_inventories[player_id][item_id]])
+
+	db.exec("DELETE FROM door_states")
+	for building_id in door_states:
+		for door_index in door_states[building_id]:
+			db.exec("INSERT INTO door_states (building_id, door_index, open) VALUES (?, ?, ?)",
+				[building_id, door_index, 1 if door_states[building_id][door_index] else 0])
 
 	for entry in pending_log:
 		db.exec("INSERT INTO event_log (id, tick, event_type, message, data) VALUES (?, ?, ?, ?, ?)",
@@ -445,8 +460,24 @@ func player_inventory_listing(player_id: int) -> Array:
 	return result
 
 
+## Doors persist as explicit absolute states, set by whoever toggles them
+## (the requester reports the target state derived from its own geometry;
+## scenario defaults from the deterministic assembler cover untouched doors).
+func set_door_state(building_id: int, door_index: int, open: bool) -> void:
+	if not buildings.has(building_id):
+		return
+	if not door_states.has(building_id):
+		door_states[building_id] = {}
+	door_states[building_id][door_index] = open
+
+
+func door_overrides(building_id: int) -> Dictionary:
+	return door_states.get(building_id, {}).duplicate()
+
+
 ## Everything a client needs to assemble building `building_id` physically.
-## Deterministic input to BuildingAssembler on host and client alike.
+## Deterministic input to BuildingAssembler on host and client alike (door
+## overrides are the one live-state addition — they come from the database).
 func assembly_manifest(building_id: int) -> Dictionary:
 	if not buildings.has(building_id):
 		return {}
@@ -457,7 +488,9 @@ func assembly_manifest(building_id: int) -> Dictionary:
 	return {
 		"building_id": building_id, "world_seed": world_seed,
 		"building_type": b.type, "region_kind": regions[b.region_id].kind,
+		"position": [b.x, b.y],
 		"containers": container_list,
+		"doors": door_overrides(building_id),
 	}
 
 

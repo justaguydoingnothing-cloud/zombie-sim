@@ -1,0 +1,15 @@
+{
+	"id": "pharmacy_front",
+	"size": [6, 3],
+	"windows": ["s", "w", "e"],
+	"slots": [
+		{ "model": "bookcaseOpen", "pos": [2.2, 1.6], "rot": 0, "p": 1.0, "role": "shelf" },
+		{ "model": "bookcaseOpen", "pos": [4.4, 1.6], "rot": 0, "p": 1.0, "role": "shelf" },
+		{ "model": "bookcaseOpen", "pos": [6.6, 1.6], "rot": 0, "p": 1.0, "role": "shelf" },
+		{ "model": "bookcaseOpen", "pos": [8.8, 1.6], "rot": 0, "p": 1.0, "role": "shelf" },
+		{ "model": "chair", "pos": [11.2, 4.4], "rot": 270, "p": 0.7 },
+		{ "model": "chair", "pos": [11.2, 5.2], "rot": 270, "p": 0.7 },
+		{ "model": "pottedPlant", "pos": [0.5, 5.4], "rot": 0, "p": 0.6 },
+		{ "model": "trashcan", "pos": [11.5, 0.7], "rot": 0, "p": 0.5 }
+	]
+}

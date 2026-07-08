@@ -1,7 +1,12 @@
 extends Node
 ## Autoload "Net" — the multiplayer scaffold. Host-authoritative from commit
-## one: the host runs the sim (see SimClock) and pushes compact state
-## snapshots on a timer; clients only ever receive replicated state.
+## one: the host runs the sim (see SimClock), validates every world-state
+## request, and replicates results; clients only ever receive state.
+##
+## Session modes: "map" (M1 debug map), "house" (M2 single building),
+## "town" (M3 streaming town). The pattern never changes: host answers itself
+## directly, clients go through validated RPC round-trips, results come back
+## through one signal, and no client path writes world state.
 ##
 ## ENetMultiplayerPeer for now; Steam networking is a much later milestone.
 
@@ -14,27 +19,35 @@ signal join_failed(reason: String)
 signal peer_count_changed(count: int)
 signal inspect_result(text: String)
 signal snapshot_applied
-# House mode (Milestone 2): the physical world's replication surface.
-signal manifest_received                        # client got the house manifest
-signal client_house_ready(peer_id: int)         # host: a client finished assembling
+# House/town: the physical world's replication surface.
+signal manifest_received                        # client got the single-house manifest
+signal town_received                            # client got the town session
+signal client_scene_ready(peer_id: int)         # host: a client's active scene is loaded
+signal building_manifest_received(building_id: int)
 signal loot_opened(container_id: int, label: String, contents: Array, carry: float, carry_max: float)
 signal loot_update(result: Dictionary)
-signal door_toggled(door_id: int, open: bool)
+signal door_toggled(building_id: int, door_index: int, open: bool)
+signal ready_set_changed
 
-## The one and only source the debug map renders from, on host and client alike.
+## The one and only source the debug map / town map renders from, everywhere.
 var world_view := WorldView.new()
 
-## "map" = Milestone 1 debug-map session; "house" = physical house session.
-var mode := "map"
-var house_manifest := {}
-var door_states := {}          # door_id -> open; host-authoritative runtime state
+var mode := "map"              # "map" | "house" | "town"
+var house_manifest := {}       # house mode: the single building
+var town_seed := 0             # town mode (clients need it for env generation)
+var building_manifests := {}   # client cache: bid -> manifest (doors kept live)
 var bot_mode := false          # CLI: host player auto-walks for MP acceptance
+var spawn_hints := {}          # host: peer -> Vector3 requested spawn
+var pending_spawn_hint := Vector3.INF  # client: hint to send with scene-ready
 
-signal ready_set_changed
 ## Peers whose active scene is loaded. Player synchronizers gate visibility on
 ## this so nothing syncs toward a peer that can't resolve the node path yet
 ## (early sends poison the scene cache and the pairing never recovers).
 var ready_peers := {}
+## Host: per-peer set of buildings the peer has FULLY assembled. Door state
+## sync is targeted through this — a client never receives building sync data
+## for geometry it hasn't finished building (per-building readiness handshake).
+var peer_building_ready := {}
 
 var _snapshot_timer: Timer
 
@@ -45,7 +58,7 @@ func _ready() -> void:
 	_snapshot_timer.timeout.connect(_broadcast_snapshot)
 	add_child(_snapshot_timer)
 	multiplayer.peer_connected.connect(_on_peer_connected)
-	multiplayer.peer_disconnected.connect(func(_id): peer_count_changed.emit(get_peer_count()))
+	multiplayer.peer_disconnected.connect(_on_peer_disconnected)
 	multiplayer.connection_failed.connect(func():
 		reset()
 		join_failed.emit("Connection failed."))
@@ -93,8 +106,7 @@ func join(ip: String, port := DEFAULT_PORT) -> Error:
 	return OK
 
 
-## Host a session around one assembled building. The manifest is the complete
-## deterministic input clients need to build the same house locally.
+## M2 mode: a session around one assembled building.
 func host_house(building_id: int, port := DEFAULT_PORT) -> Error:
 	if SimClock.world == null:
 		return ERR_UNCONFIGURED
@@ -102,7 +114,15 @@ func host_house(building_id: int, port := DEFAULT_PORT) -> Error:
 	if house_manifest.is_empty():
 		return ERR_DOES_NOT_EXIST
 	mode = "house"
-	door_states = {}
+	return host(port)
+
+
+## M3 mode: the streaming town.
+func host_town(port := DEFAULT_PORT) -> Error:
+	if SimClock.world == null:
+		return ERR_UNCONFIGURED
+	mode = "town"
+	town_seed = SimClock.world.world_seed
 	return host(port)
 
 
@@ -114,9 +134,12 @@ func reset() -> void:
 	world_view = WorldView.new()
 	mode = "map"
 	house_manifest = {}
-	door_states = {}
+	building_manifests = {}
+	town_seed = 0
 	bot_mode = false
 	ready_peers = {}
+	peer_building_ready = {}
+	spawn_hints = {}
 
 
 ## Works identically on host and client: host answers locally, client asks the
@@ -135,10 +158,20 @@ func _on_peer_connected(peer_id: int) -> void:
 	peer_count_changed.emit(get_peer_count())
 	if not is_authority() or SimClock.world == null:
 		return
-	if mode == "house":
-		_rpc_receive_manifest.rpc_id(peer_id, house_manifest, door_states)
-	else:
-		_rpc_receive_static.rpc_id(peer_id, SimClock.world.static_snapshot())
+	match mode:
+		"house":
+			_rpc_receive_manifest.rpc_id(peer_id, house_manifest)
+		"town":
+			_rpc_receive_town.rpc_id(peer_id, SimClock.world.static_snapshot(), town_seed)
+		_:
+			_rpc_receive_static.rpc_id(peer_id, SimClock.world.static_snapshot())
+
+
+func _on_peer_disconnected(peer_id: int) -> void:
+	peer_count_changed.emit(get_peer_count())
+	ready_peers.erase(peer_id)
+	peer_building_ready.erase(peer_id)
+	spawn_hints.erase(peer_id)
 
 
 func _broadcast_snapshot() -> void:
@@ -155,6 +188,14 @@ func _broadcast_snapshot() -> void:
 func _rpc_receive_static(data: Dictionary) -> void:
 	world_view.apply_static(data)
 	join_succeeded.emit()
+
+
+@rpc("authority", "call_remote", "reliable")
+func _rpc_receive_town(data: Dictionary, seed_value: int) -> void:
+	world_view.apply_static(data)
+	town_seed = seed_value
+	mode = "town"
+	town_received.emit()
 
 
 @rpc("authority", "call_remote", "reliable")
@@ -175,26 +216,112 @@ func _rpc_receive_inspect(text: String) -> void:
 	inspect_result.emit(text)
 
 
-# --------------------------------------------- house mode: players & looting
-# Pattern is always the same: the host answers itself directly, clients go
-# through a validated RPC round-trip, results come back through one signal.
-# Nothing in any client path writes world state.
+# ------------------------------------------------ players and scene readiness
 
 ## player_id: host player is 1, clients use their session peer id for now.
 func player_id_for(peer: int) -> int:
 	return peer
 
 
+## Client: my active scene is loaded; spawn me (optionally near `hint`).
+func notify_scene_ready(hint := Vector3.INF) -> void:
+	_rpc_scene_ready.rpc_id(1, hint)
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _rpc_scene_ready(hint: Vector3) -> void:
+	if not is_authority():
+		return
+	var sender := multiplayer.get_remote_sender_id()
+	if hint != Vector3.INF:
+		spawn_hints[sender] = hint
+	ready_peers[sender] = true
+	ready_set_changed.emit()
+	_rpc_ready_set.rpc(ready_peers.keys())
+	client_scene_ready.emit(sender)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _rpc_ready_set(peers: Array) -> void:
+	ready_peers.clear()
+	for peer in peers:
+		ready_peers[int(peer)] = true
+	ready_set_changed.emit()
+
+
+# ------------------------------------------- building manifests (town mode)
+
+## Host (called by its StreamingManager): a building entered `peer`'s bubble.
+func send_building_enter(peer: int, building_id: int) -> void:
+	if SimClock.world == null:
+		return
+	_rpc_building_enter.rpc_id(peer, SimClock.world.assembly_manifest(building_id))
+
+
+## Host: a building left `peer`'s bubble; its readiness is withdrawn with it.
+func send_building_exit(peer: int, building_id: int) -> void:
+	if peer_building_ready.has(peer):
+		peer_building_ready[peer].erase(building_id)
+	_rpc_building_exit.rpc_id(peer, building_id)
+
+
+## Client: safety net when sprinting outruns the manifest stream.
+func request_building_manifest(building_id: int) -> void:
+	if not is_authority():
+		_rpc_request_manifest.rpc_id(1, building_id)
+
+
+## Client: my copy of this building finished assembling — building-scoped
+## sync (doors) may now flow to me.
+func notify_building_ready(building_id: int) -> void:
+	if is_authority():
+		return
+	_rpc_building_ready.rpc_id(1, building_id)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _rpc_building_enter(manifest: Dictionary) -> void:
+	if manifest.is_empty():
+		return
+	var bid := int(manifest.building_id)
+	building_manifests[bid] = manifest
+	building_manifest_received.emit(bid)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _rpc_building_exit(building_id: int) -> void:
+	building_manifests.erase(building_id)
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _rpc_request_manifest(building_id: int) -> void:
+	if not is_authority() or SimClock.world == null:
+		return
+	_rpc_building_enter.rpc_id(multiplayer.get_remote_sender_id(),
+		SimClock.world.assembly_manifest(building_id))
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _rpc_building_ready(building_id: int) -> void:
+	if not is_authority():
+		return
+	var sender := multiplayer.get_remote_sender_id()
+	if not peer_building_ready.has(sender):
+		peer_building_ready[sender] = {}
+	peer_building_ready[sender][building_id] = true
+
+
+# --------------------------------------------------------- looting and doors
+
 func container_label(container_id: int) -> String:
-	for entry in house_manifest.get("containers", []):
-		if int(entry[0]) == container_id:
-			return str(entry[1]).replace("_", " ")
+	var sources := [house_manifest]
+	for bid in building_manifests:
+		sources.append(building_manifests[bid])
+	for manifest in sources:
+		for entry in manifest.get("containers", []):
+			if int(entry[0]) == container_id:
+				return str(entry[1]).replace("_", " ")
 	return "container"
-
-
-## Client tells the host its house scene is assembled and ready for a body.
-func notify_house_ready() -> void:
-	_rpc_house_ready.rpc_id(1)
 
 
 func request_open_container(container_id: int) -> void:
@@ -217,53 +344,26 @@ func request_take(container_id: int, item_id: int, qty: int) -> void:
 		_rpc_request_take.rpc_id(1, container_id, item_id, qty)
 
 
-func request_toggle_door(door_id: int) -> void:
+## Doors carry an ABSOLUTE target state: the requester derives it from its own
+## assembled geometry, the host stores it in the database and fans it out only
+## to peers whose copy of that building is assembly-ready.
+func request_toggle_door(building_id: int, door_index: int, open: bool) -> void:
 	if is_authority():
-		_toggle_door(door_id)
+		_set_door(building_id, door_index, open)
 	else:
-		_rpc_request_door.rpc_id(1, door_id)
+		_rpc_request_door.rpc_id(1, building_id, door_index, open)
 
 
-func _toggle_door(door_id: int) -> void:
-	var open: bool = not door_states.get(door_id, false)
-	door_states[door_id] = open
-	door_toggled.emit(door_id, open)
-	if get_peer_count() > 0:
-		_rpc_door_state.rpc(door_id, open)
-
-
-## Host registers initial door states straight from the assembly report so
-## scenario-opened doors and runtime toggles live in one place.
-func register_door_states(door_records: Array) -> void:
-	for record in door_records:
-		door_states[int(record.id)] = bool(record.open)
-
-
-@rpc("any_peer", "call_remote", "reliable")
-func _rpc_house_ready() -> void:
-	if not is_authority():
+func _set_door(building_id: int, door_index: int, open: bool) -> void:
+	if SimClock.world == null:
 		return
-	var sender := multiplayer.get_remote_sender_id()
-	ready_peers[sender] = true
-	ready_set_changed.emit()
-	_rpc_ready_set.rpc(ready_peers.keys())
-	client_house_ready.emit(sender)
-
-
-@rpc("authority", "call_remote", "reliable")
-func _rpc_ready_set(peers: Array) -> void:
-	ready_peers.clear()
-	for peer in peers:
-		ready_peers[int(peer)] = true
-	ready_set_changed.emit()
-
-
-@rpc("authority", "call_remote", "reliable")
-func _rpc_receive_manifest(manifest: Dictionary, doors: Dictionary) -> void:
-	house_manifest = manifest
-	mode = "house"
-	door_states = doors
-	manifest_received.emit()
+	SimClock.world.set_door_state(building_id, door_index, open)
+	door_toggled.emit(building_id, door_index, open)
+	for peer in multiplayer.get_peers():
+		var ready: bool = peer_building_ready.get(peer, {}).has(building_id) \
+			or (mode == "house" and ready_peers.has(peer))
+		if ready:
+			_rpc_door_state.rpc_id(peer, building_id, door_index, open)
 
 
 @rpc("any_peer", "call_remote", "reliable")
@@ -297,12 +397,46 @@ func _rpc_receive_take(result: Dictionary) -> void:
 
 
 @rpc("any_peer", "call_remote", "reliable")
-func _rpc_request_door(door_id: int) -> void:
+func _rpc_request_door(building_id: int, door_index: int, open: bool) -> void:
 	if is_authority():
-		_toggle_door(door_id)
+		_set_door(building_id, door_index, open)
 
 
 @rpc("authority", "call_remote", "reliable")
-func _rpc_door_state(door_id: int, open: bool) -> void:
-	door_states[door_id] = open
-	door_toggled.emit(door_id, open)
+func _rpc_door_state(building_id: int, door_index: int, open: bool) -> void:
+	# Keep the cached manifest live so a later (re)assembly reproduces this.
+	if building_manifests.has(building_id):
+		building_manifests[building_id].doors[door_index] = open
+	if not house_manifest.is_empty() and int(house_manifest.get("building_id", -1)) == building_id:
+		house_manifest.doors[door_index] = open
+	door_toggled.emit(building_id, door_index, open)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _rpc_receive_manifest(manifest: Dictionary) -> void:
+	house_manifest = manifest
+	mode = "house"
+	manifest_received.emit()
+
+
+# Debug/acceptance: compare a building's deterministic plan hash across peers.
+signal plan_hash_received(building_id: int, hash_text: String)
+
+
+func request_plan_hash(building_id: int) -> void:
+	if not is_authority():
+		_rpc_request_plan_hash.rpc_id(1, building_id)
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _rpc_request_plan_hash(building_id: int) -> void:
+	if not is_authority() or SimClock.world == null:
+		return
+	var plan_result := BuildingAssembler.new().plan(SimClock.world.assembly_manifest(building_id))
+	var hash_text: String = "" if plan_result.has("unsupported") else plan_result.report.hash
+	_rpc_receive_plan_hash.rpc_id(multiplayer.get_remote_sender_id(), building_id, hash_text)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _rpc_receive_plan_hash(building_id: int, hash_text: String) -> void:
+	plan_hash_received.emit(building_id, hash_text)

@@ -2,6 +2,7 @@
 	"plans": [
 		{
 			"id": "bungalow_a",
+			"type": "house",
 			"size": [6, 4],
 			"rooms": [
 				{ "template": "kitchen",       "rect": [0, 0, 3, 2] },
@@ -23,6 +24,7 @@
 		},
 		{
 			"id": "bungalow_garage",
+			"type": "house",
 			"size": [7, 4],
 			"rooms": [
 				{ "template": "garage",            "rect": [0, 0, 2, 2] },
@@ -47,6 +49,7 @@
 		},
 		{
 			"id": "cottage",
+			"type": "house",
 			"size": [5, 4],
 			"rooms": [
 				{ "template": "kitchen_small", "rect": [0, 0, 2, 2] },
@@ -64,6 +67,53 @@
 				{ "a": "living_room",   "b": "hallway",       "edge": ["h", 2, 2], "kind": "wide" },
 				{ "a": "small_bedroom", "b": "hallway",       "edge": ["v", 3, 1], "kind": "door" },
 				{ "a": "kids_bedroom",  "b": "living_room",   "edge": ["v", 3, 2], "kind": "door" }
+			]
+		},
+		{
+			"id": "market_a",
+			"type": "supermarket",
+			"size": [10, 7],
+			"rooms": [
+				{ "template": "sales_floor",   "rect": [0, 0, 7, 5] },
+				{ "template": "checkout_area", "rect": [0, 5, 7, 2] },
+				{ "template": "stockroom",     "rect": [7, 0, 3, 7] }
+			],
+			"doors": [
+				{ "a": "checkout_area", "b": null,          "edge": ["h", 4, 7], "kind": "front" },
+				{ "a": "checkout_area", "b": null,          "edge": ["h", 2, 7], "kind": "wide" },
+				{ "a": "stockroom",     "b": null,          "edge": ["h", 8, 0], "kind": "back" },
+				{ "a": "sales_floor",   "b": "checkout_area", "edge": ["h", 2, 5], "kind": "wide" },
+				{ "a": "sales_floor",   "b": "checkout_area", "edge": ["h", 4, 5], "kind": "wide" },
+				{ "a": "sales_floor",   "b": "stockroom",   "edge": ["v", 7, 1], "kind": "door" },
+				{ "a": "checkout_area", "b": "stockroom",   "edge": ["v", 7, 5], "kind": "door" }
+			]
+		},
+		{
+			"id": "pharmacy_a",
+			"type": "pharmacy",
+			"size": [6, 5],
+			"rooms": [
+				{ "template": "pharmacy_back",  "rect": [0, 0, 6, 2] },
+				{ "template": "pharmacy_front", "rect": [0, 2, 6, 3] }
+			],
+			"doors": [
+				{ "a": "pharmacy_front", "b": null,            "edge": ["h", 2, 5], "kind": "front" },
+				{ "a": "pharmacy_back",  "b": null,            "edge": ["h", 4, 0], "kind": "back" },
+				{ "a": "pharmacy_front", "b": "pharmacy_back", "edge": ["h", 1, 2], "kind": "wide" }
+			]
+		},
+		{
+			"id": "gas_a",
+			"type": "gas_station",
+			"size": [5, 4],
+			"rooms": [
+				{ "template": "gas_shop",    "rect": [0, 0, 3, 4] },
+				{ "template": "gas_storage", "rect": [3, 0, 2, 4] }
+			],
+			"doors": [
+				{ "a": "gas_shop",    "b": null,          "edge": ["h", 1, 4], "kind": "front" },
+				{ "a": "gas_storage", "b": null,          "edge": ["h", 4, 0], "kind": "back" },
+				{ "a": "gas_shop",    "b": "gas_storage", "edge": ["v", 3, 1], "kind": "door" }
 			]
 		}
 	]

@@ -257,3 +257,88 @@ covered planks/crates. No Quaternius needed this milestone (it stays the
 designated gap-filler). Only the ~57 models this milestone needs are imported
 — never whole packs — and each has its ASSETS.md line. Collisions are
 AABB-derived boxes, not trimeshes; rugs and plants get none.
+
+# Milestone 3: The Town Streams In
+
+## The streaming law
+
+The database remains the only authority; streamed geometry is a DISPOSABLE
+VIEW of it. Nothing is ever saved from a building's physical form — when it
+streams out it is simply freed, and when it streams back in it reproduces
+from (database + deterministic assembler plan). M2's bit-identical assembly
+guarantee is what makes this free; M3 extended it to live door states by
+moving them into the database (door_states table, keyed building_id +
+door_index, rows only for doors ever touched, scenario defaults otherwise).
+
+Door toggles carry an ABSOLUTE target state derived from the requester's own
+geometry, not a flip: the host never needs to derive a door's current state
+for a building it hasn't assembled (its bubble is not every player's bubble),
+and last-write-wins is a fine conflict rule for doors.
+
+## Plan/build split
+
+BuildingAssembler is now plan() (pure data: floor plan, scenario, furniture,
+container bindings, door defaults + db overrides, validation, hash — no
+nodes) plus begin_build/build_step(budget_usec) which instantiates the plan's
+op list sliceable across frames. assemble() wraps both for M2 compatibility.
+Buildings under construction live in the tree and grow piece by piece — this
+spreads enter-tree cost and visually reads as scaffolding-up at distance.
+The geometry hash is structural (module list + scenario), deliberately
+excluding door open/closed, which is runtime state.
+
+## Streaming machinery
+
+Per machine, StreamingManager streams the LOCAL player's bubble: proxy
+(footprint box + roof slab, no collision) inside load radius 120 m, full
+assembly inside 70 m, dissolve outside 160 m (the 40 m gap is hysteresis).
+The host additionally computes every client's bubble from synced player
+positions and issues/withdraws assembly manifests — the M2 manifest pipeline
+generalized. The assembly queue is sorted by distance every refresh (0.25 s)
+so the building being walked at finishes first; the budget is 2.5 ms of
+assembly work per frame (tuning: stream_frame_budget_ms). Sprinting at 6 m/s
+gives ~10 s inside the 70 m band to finish a ~250-op building that needs
+~10-40 budgeted frames — margin is an order of magnitude. Instrumented: the
+overlay reports streamed counts, queue depth, per-frame assembly cost, worst
+frame, over-budget frames, and "late assemblies" (player within 6 m of an
+unfinished building — acceptance requires zero).
+
+The M2 multiplayer traps are handled by design in the streaming flow:
+manifests only flow host→client (no spawner), building-scoped sync (doors)
+is gated on a per-building readiness handshake (client reports each finished
+assembly; host fans door updates only to ready peers), and door state races
+during the build window are closed by re-applying live manifest/db states at
+assembly completion. Gunshops have no floor plan yet and stay permanent
+proxies (unsupported-type path).
+
+## Commercial types
+
+Supermarket (10x7 cells: sales floor with ten gondola shelves, checkout
+lanes, stockroom), pharmacy (6x5: shelf floor + counter room with two
+back-shelves), gas station (5x4: kiosk shop + storage). M1's container
+profiles mapped cleanly — shelf/shelf/store_shelf role slots outnumber the
+worldgen container counts, so no worldgen loot changes were needed. What DID
+change in worldgen: minimum physical separation (34 m commercial, 26 m rural)
+because M3 makes footprints real — this alters world seeding from M1/M2
+worlds. Three new probed kit pieces (kitchenBar, kitchenBarEnd,
+bookcaseClosedWide) — see ASSETS.md.
+
+## Streets, terrain, map
+
+Flat ground plane; road network derived from the region layout (spokes
+through the residential districts, ring road, core loop, row streets between
+the 44 m house grid rows); streetlights, placeholder cars, rural fences from
+the seeded RNG — all built once at scene load, deterministic per machine.
+The M1 debug map is now the town map overlay (M): same database ids and live
+fullness fade from the sim snapshots, player markers, click-to-ping (light
+beam at the building's world position). Map coordinates ARE world
+coordinates: db (x, y) == world (x, z), buildings centered on their db point.
+
+## Known coarseness for later milestones
+
+- Buildings are axis-aligned (no rotation toward streets); rotating them
+  means rotating spawn points, container transforms, and the proxy — do it
+  when the town look matters.
+- Interaction requests are not distance-validated host-side yet (trusted
+  clients); tighten when gameplay stakes exist.
+- Roads are overlay quads with no lot awareness; a bigger town wants a real
+  street graph that worldgen and roads share.

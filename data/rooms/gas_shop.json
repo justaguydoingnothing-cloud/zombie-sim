@@ -1,0 +1,15 @@
+{
+	"id": "gas_shop",
+	"size": [3, 4],
+	"windows": ["s", "w"],
+	"slots": [
+		{ "model": "bookcaseOpen", "pos": [0.5, 2.2], "rot": 90, "p": 1.0, "role": "store_shelf" },
+		{ "model": "bookcaseOpen", "pos": [0.5, 3.4], "rot": 90, "p": 1.0, "role": "store_shelf" },
+		{ "model": "bookcaseOpen", "pos": [2.8, 1.8], "rot": 0, "p": 1.0, "role": "store_shelf" },
+		{ "model": "bookcaseOpen", "pos": [4.2, 1.8], "rot": 0, "p": 1.0, "role": "store_shelf" },
+		{ "model": "kitchenBar", "pos": [4.6, 5.6], "rot": 90, "p": 1.0 },
+		{ "model": "kitchenBarEnd", "pos": [4.6, 6.25], "rot": 90, "p": 0.9 },
+		{ "model": "trashcan", "pos": [0.6, 7.3], "rot": 0, "p": 0.7 },
+		{ "model": "cardboardBoxOpen", "pos": [1.6, 5.4], "rot": 65, "p": 0.5 }
+	]
+}

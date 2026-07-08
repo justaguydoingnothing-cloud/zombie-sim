@@ -61,6 +61,10 @@ leave={
 "deadzone": 0.5,
 "events": [Object(InputEventKey,"physical_keycode":4194339)]
 }
+map={
+"deadzone": 0.5,
+"events": [Object(InputEventKey,"physical_keycode":77)]
+}
 
 [rendering]
 

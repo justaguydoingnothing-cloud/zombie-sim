@@ -76,6 +76,11 @@ func _ready() -> void:
 	house_button.pressed.connect(_on_host_house_pressed)
 	house_row.add_child(house_button)
 
+	var town_button := Button.new()
+	town_button.text = "Host Town (streaming, first person)"
+	town_button.pressed.connect(_on_host_town_pressed)
+	panel.add_child(town_button)
+
 	panel.add_child(HSeparator.new())
 
 	var quit_button := Button.new()
@@ -90,6 +95,7 @@ func _ready() -> void:
 
 	Net.join_succeeded.connect(_on_join_succeeded)
 	Net.manifest_received.connect(func(): get_tree().change_scene_to_file("res://scenes/house_test.tscn"))
+	Net.town_received.connect(func(): get_tree().change_scene_to_file("res://scenes/town.tscn"))
 	Net.join_failed.connect(func(reason): _status.text = reason)
 
 
@@ -133,6 +139,26 @@ func _on_host_house_pressed() -> void:
 		SimClock.close_world()
 		return
 	get_tree().change_scene_to_file("res://scenes/house_test.tscn")
+
+
+func _on_host_town_pressed() -> void:
+	var db_path := SimClock.DEFAULT_WORLD_PATH
+	var world_exists := FileAccess.file_exists(ProjectSettings.globalize_path(db_path))
+	var loaded: bool
+	if _new_world_check.button_pressed or not world_exists:
+		var seed_value := int(_seed_edit.text) if _seed_edit.text.is_valid_int() else randi()
+		_status.text = "Generating world..."
+		loaded = SimClock.start_new_world(db_path, seed_value)
+	else:
+		loaded = SimClock.load_world(db_path)
+	if not loaded:
+		_status.text = "Failed to create/load world (see log)."
+		return
+	if Net.host_town() != OK:
+		_status.text = "Failed to host town (port in use?)."
+		SimClock.close_world()
+		return
+	get_tree().change_scene_to_file("res://scenes/town.tscn")
 
 
 ## Default demo house: the residential house with the most containers.

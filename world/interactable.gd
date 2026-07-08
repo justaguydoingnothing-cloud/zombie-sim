@@ -8,6 +8,7 @@ extends StaticBody3D
 
 var kind := ""          # "container" | "door"
 var target_id := -1     # container_id, or door index within the building
+var building_id := -1   # doors are keyed (building_id, door_index) since M3
 var label := ""         # "pantry", "bathroom cabinet", "front door", ...
 var is_open := false    # doors only
 

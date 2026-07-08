@@ -1,0 +1,16 @@
+{
+	"id": "checkout_area",
+	"size": [7, 2],
+	"windows": ["s"],
+	"slots": [
+		{ "model": "kitchenBar", "pos": [2.6, 1.9], "rot": 90, "p": 1.0 },
+		{ "model": "kitchenBar", "pos": [2.6, 2.74], "rot": 90, "p": 1.0 },
+		{ "model": "kitchenBarEnd", "pos": [2.6, 3.35], "rot": 90, "p": 0.9 },
+		{ "model": "kitchenBar", "pos": [7.4, 1.9], "rot": 90, "p": 1.0 },
+		{ "model": "kitchenBar", "pos": [7.4, 2.74], "rot": 90, "p": 1.0 },
+		{ "model": "kitchenBarEnd", "pos": [7.4, 3.35], "rot": 90, "p": 0.9 },
+		{ "model": "cardboardBoxOpen", "pos": [11.5, 1.2], "rot": 15, "p": 0.6 },
+		{ "model": "trashcan", "pos": [13.3, 0.8], "rot": 0, "p": 0.7 },
+		{ "model": "pottedPlant", "pos": [0.6, 0.7], "rot": 0, "p": 0.5 }
+	]
+}

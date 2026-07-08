@@ -19,8 +19,10 @@ Import policy: pull only the models a milestone actually needs, never whole
 packs. Milestone 2 note: Kenney's Furniture Kit covered both building modules
 and furniture, and its Survival Kit covered barricade/clutter props, so no
 Quaternius pieces were needed yet (Quaternius remains the designated fallback
-for gaps). Each kit folder keeps the kit's own `LICENSE.txt` alongside the
-models.
+for gaps). Milestone 3 added three Furniture Kit pieces (checkout counters and
+a wide shelf gondola) for the commercial interiors — probed via
+tools/asset_probe.gd before any template referenced them, per THE GRID LAW.
+Each kit folder keeps the kit's own `LICENSE.txt` alongside the models.
 
 ## Register
 
@@ -33,6 +35,7 @@ models.
 | kenney_furniture/bedDouble.glb | https://kenney.nl/assets/furniture-kit | Kenney | CC0 |
 | kenney_furniture/bedSingle.glb | https://kenney.nl/assets/furniture-kit | Kenney | CC0 |
 | kenney_furniture/bookcaseClosedDoors.glb | https://kenney.nl/assets/furniture-kit | Kenney | CC0 |
+| kenney_furniture/bookcaseClosedWide.glb | https://kenney.nl/assets/furniture-kit | Kenney | CC0 |
 | kenney_furniture/bookcaseOpen.glb | https://kenney.nl/assets/furniture-kit | Kenney | CC0 |
 | kenney_furniture/books.glb | https://kenney.nl/assets/furniture-kit | Kenney | CC0 |
 | kenney_furniture/cabinetBed.glb | https://kenney.nl/assets/furniture-kit | Kenney | CC0 |
@@ -50,6 +53,8 @@ models.
 | kenney_furniture/floorCorner.glb | https://kenney.nl/assets/furniture-kit | Kenney | CC0 |
 | kenney_furniture/floorFull.glb | https://kenney.nl/assets/furniture-kit | Kenney | CC0 |
 | kenney_furniture/floorHalf.glb | https://kenney.nl/assets/furniture-kit | Kenney | CC0 |
+| kenney_furniture/kitchenBar.glb | https://kenney.nl/assets/furniture-kit | Kenney | CC0 |
+| kenney_furniture/kitchenBarEnd.glb | https://kenney.nl/assets/furniture-kit | Kenney | CC0 |
 | kenney_furniture/kitchenCabinet.glb | https://kenney.nl/assets/furniture-kit | Kenney | CC0 |
 | kenney_furniture/kitchenCabinetDrawer.glb | https://kenney.nl/assets/furniture-kit | Kenney | CC0 |
 | kenney_furniture/kitchenCabinetUpper.glb | https://kenney.nl/assets/furniture-kit | Kenney | CC0 |

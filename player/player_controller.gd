@@ -29,8 +29,15 @@ var is_sprinting := false
 var is_crouching := false
 var sync_pitch := 0.0       # replicated so remote heads tilt
 
-var bot_mode := false       # CLI: auto-walk in a circle for MP acceptance
+var bot_mode := false       # CLI: auto-walk for MP/streaming acceptance
+var bot_waypoints: Array = []   # world positions; walked in order, then idle
+var bot_speed := 6.0
 var _bot_angle := 0.0
+var _bot_last_pos := Vector3.ZERO
+var _bot_stuck_timer := 0.0
+var _bot_detour_side := 1.0
+var _bot_detour := false
+var _bot_detour_len := 18.0
 
 var head: Node3D
 var first_person_rig: Node3D
@@ -207,20 +214,58 @@ func _try_interact() -> void:
 		"container":
 			Net.request_open_container(_aimed.target_id)
 		"door":
-			Net.request_toggle_door(_aimed.target_id)
+			Net.request_toggle_door(_aimed.building_id, _aimed.target_id, not _aimed.is_open)
 
 
 func _bot_walk(delta: float) -> void:
-	_bot_angle += delta * 0.8
-	var center := Vector3(6.0, 0, 14.0)
-	var target := center + Vector3(cos(_bot_angle), 0, sin(_bot_angle)) * 3.0
+	var target: Vector3
+	if not bot_waypoints.is_empty():
+		target = bot_waypoints[0]
+		if Vector3(global_position.x, 0, global_position.z).distance_to(Vector3(target.x, 0, target.z)) < 1.2:
+			bot_waypoints.pop_front()
+			_bot_detour = false
+			_bot_detour_len = 18.0
+			if bot_waypoints.is_empty():
+				velocity.x = 0
+				velocity.z = 0
+				move_and_slide()
+				return
+			target = bot_waypoints[0]
+	else:
+		_bot_angle += delta * 0.8
+		var center := Vector3(6.0, 0, 14.0)
+		target = center + Vector3(cos(_bot_angle), 0, sin(_bot_angle)) * 3.0
 	var direction := (target - global_position)
 	direction.y = 0
 	if direction.length() > 0.1:
 		direction = direction.normalized()
-	velocity.x = direction.x * WALK_SPEED
-	velocity.z = direction.z * WALK_SPEED
+	is_sprinting = bot_speed > WALK_SPEED + 0.1
+	velocity.x = direction.x * bot_speed
+	velocity.z = direction.z * bot_speed
 	if not is_on_floor():
 		velocity.y -= GRAVITY * delta
 	rotation.y = atan2(-direction.x, -direction.z)
 	move_and_slide()
+	# Unstick: a straight route inevitably meets a building face; a human
+	# would walk around it. Swing the travel direction ±60° with an
+	# escalating detour radius (escapes any convex footprint), replacing a
+	# failed detour instead of stacking them.
+	if not bot_waypoints.is_empty():
+		if global_position.distance_to(_bot_last_pos) < bot_speed * delta * 0.25:
+			_bot_stuck_timer += delta
+		else:
+			_bot_stuck_timer = 0.0
+		_bot_last_pos = global_position
+		if _bot_stuck_timer > 1.0:
+			_bot_stuck_timer = 0.0
+			if _bot_detour and bot_waypoints.size() > 1:
+				bot_waypoints.pop_front()
+			var main: Vector3 = bot_waypoints[0]
+			var base := main - global_position
+			base.y = 0
+			base = base.normalized()
+			var rotated := base.rotated(Vector3.UP, deg_to_rad(60.0) * _bot_detour_side)
+			_bot_detour_side *= -1.0
+			bot_waypoints.push_front(global_position + rotated * _bot_detour_len)
+			_bot_detour_len = minf(_bot_detour_len + 10.0, 60.0)
+			_bot_detour = true

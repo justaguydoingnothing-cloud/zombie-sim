@@ -62,11 +62,16 @@ static func generate(db_path: String, seed_value: int, params: Dictionary) -> bo
 	var next_building_id := 1
 	var bp: Dictionary = params.buildings
 
-	# Commercial core: gaussian scatter around the town center.
+	# Commercial core: gaussian scatter around the town center, with minimum
+	# separation so physical footprints never interpenetrate (M3 streams real
+	# geometry; largest commercial footprint is 20 m, 34 m spacing leaves
+	# street room). This changed world seeding vs M1/M2 — noted in DESIGN.md.
 	var commercial_region: Dictionary = regions[0]
+	var commercial_spots: Array[Vector2] = []
 	for type in bp.commercial:
 		for i in int(bp.commercial[type]):
-			var pos := _gauss_point(rng, center, commercial_region.radius)
+			var pos := _separated_point(rng, center, commercial_region.radius, commercial_spots, 34.0)
+			commercial_spots.append(pos)
 			buildings.append({ "id": next_building_id, "type": type, "pos": pos, "region_id": commercial_region.id })
 			next_building_id += 1
 
@@ -90,13 +95,21 @@ static func generate(db_path: String, seed_value: int, params: Dictionary) -> bo
 			buildings.append({ "id": next_building_id, "type": "gas_station", "pos": pos, "region_id": region.id })
 			next_building_id += 1
 
-	# Rural edge: scattered in an annulus around the whole town.
+	# Rural edge: scattered in an annulus, minimum 26 m apart for the same
+	# physical-footprint reason.
 	var rural_region: Dictionary = regions[regions.size() - 1]
+	var rural_spots: Array[Vector2] = []
 	for type in bp.rural:
 		for i in int(bp.rural[type]):
-			var angle := rng.randf() * TAU
-			var dist := rng.randf_range(rp.rural.inner, rp.rural.outer)
-			buildings.append({ "id": next_building_id, "type": type, "pos": center + Vector2.from_angle(angle) * dist, "region_id": rural_region.id })
+			var pos := Vector2.ZERO
+			for attempt in 40:
+				var angle := rng.randf() * TAU
+				var dist := rng.randf_range(rp.rural.inner, rp.rural.outer)
+				pos = center + Vector2.from_angle(angle) * dist
+				if _min_dist(pos, rural_spots) >= 26.0:
+					break
+			rural_spots.append(pos)
+			buildings.append({ "id": next_building_id, "type": type, "pos": pos, "region_id": rural_region.id })
 			next_building_id += 1
 
 	# --- containers + loot (the finite world supply) ---
@@ -168,6 +181,23 @@ static func _load_json(path: String):
 static func _gauss_point(rng: RandomNumberGenerator, center: Vector2, radius: float) -> Vector2:
 	var r: float = clampf(absf(rng.randfn(0.0, radius / 2.2)), 0.0, radius)
 	return center + Vector2.from_angle(rng.randf() * TAU) * r
+
+
+static func _min_dist(pos: Vector2, others: Array[Vector2]) -> float:
+	var best := INF
+	for other in others:
+		best = minf(best, pos.distance_to(other))
+	return best
+
+
+static func _separated_point(rng: RandomNumberGenerator, center: Vector2, radius: float,
+		others: Array[Vector2], min_separation: float) -> Vector2:
+	var pos := Vector2.ZERO
+	for attempt in 40:
+		pos = _gauss_point(rng, center, radius)
+		if _min_dist(pos, others) >= min_separation:
+			return pos
+	return pos
 
 
 ## Street-grid points inside a circle, ordered row-major (deterministic).

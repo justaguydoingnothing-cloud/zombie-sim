@@ -1,0 +1,17 @@
+{
+	"id": "pharmacy_back",
+	"size": [6, 2],
+	"windows": [],
+	"slots": [
+		{ "model": "kitchenBar", "pos": [3.4, 3.3], "rot": 0, "p": 1.0 },
+		{ "model": "kitchenBar", "pos": [4.26, 3.3], "rot": 0, "p": 1.0 },
+		{ "model": "kitchenBar", "pos": [5.12, 3.3], "rot": 0, "p": 1.0 },
+		{ "model": "kitchenBarEnd", "pos": [5.75, 3.3], "rot": 0, "p": 0.9 },
+		{ "model": "bookcaseClosedWide", "pos": [2.0, 0.4], "rot": 0, "p": 1.0, "role": "shelf" },
+		{ "model": "bookcaseClosedWide", "pos": [4.0, 0.4], "rot": 0, "p": 1.0, "role": "shelf" },
+		{ "model": "bathroomCabinet", "pos": [7.5, 0.15], "y": 1.5, "rot": 0, "p": 0.8 },
+		{ "model": "bathroomCabinet", "pos": [8.4, 0.15], "y": 1.5, "rot": 0, "p": 0.7 },
+		{ "model": "cardboardBoxClosed", "pos": [10.6, 0.9], "rot": 40, "p": 0.6 },
+		{ "model": "chairDesk", "pos": [9.6, 2.6], "rot": 200, "p": 0.6 }
+	]
+}

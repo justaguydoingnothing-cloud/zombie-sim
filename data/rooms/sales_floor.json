@@ -1,0 +1,23 @@
+{
+	"id": "sales_floor",
+	"size": [7, 5],
+	"windows": ["w", "e"],
+	"slots": [
+		{ "model": "bookcaseClosedWide", "pos": [2.6, 2.6], "rot": 0, "p": 1.0, "role": "shelf" },
+		{ "model": "bookcaseClosedWide", "pos": [4.5, 2.6], "rot": 0, "p": 1.0, "role": "shelf" },
+		{ "model": "bookcaseClosedWide", "pos": [6.4, 2.6], "rot": 0, "p": 1.0, "role": "shelf" },
+		{ "model": "bookcaseClosedWide", "pos": [8.3, 2.6], "rot": 0, "p": 1.0, "role": "shelf" },
+		{ "model": "bookcaseClosedWide", "pos": [2.6, 5.2], "rot": 180, "p": 1.0, "role": "shelf" },
+		{ "model": "bookcaseClosedWide", "pos": [4.5, 5.2], "rot": 180, "p": 1.0, "role": "shelf" },
+		{ "model": "bookcaseClosedWide", "pos": [6.4, 5.2], "rot": 180, "p": 1.0, "role": "shelf" },
+		{ "model": "bookcaseClosedWide", "pos": [8.3, 5.2], "rot": 180, "p": 1.0, "role": "shelf" },
+		{ "model": "bookcaseClosedWide", "pos": [3.6, 7.8], "rot": 0, "p": 1.0, "role": "shelf" },
+		{ "model": "bookcaseClosedWide", "pos": [7.2, 7.8], "rot": 0, "p": 1.0, "role": "shelf" },
+		{ "model": "kitchenFridge", "pos": [11.6, 0.4], "rot": 0, "p": 0.9 },
+		{ "model": "kitchenFridge", "pos": [12.6, 0.4], "rot": 0, "p": 0.9 },
+		{ "model": "kitchenFridge", "pos": [13.5, 0.4], "rot": 0, "p": 0.8 },
+		{ "model": "cardboardBoxClosed", "pos": [11.0, 8.6], "rot": 30, "p": 0.5 },
+		{ "model": "cardboardBoxOpen", "pos": [12.2, 9.0], "rot": 70, "p": 0.5 },
+		{ "model": "trashcan", "pos": [0.6, 9.4], "rot": 0, "p": 0.6 }
+	]
+}

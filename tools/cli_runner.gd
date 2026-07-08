@@ -50,6 +50,14 @@ func _run() -> void:
 		await _host_house(db_path, int(_opts["host-house"]))
 	elif _opts.has("join-house"):
 		await _join_house(_opts["join-house"])
+	elif _opts.has("town-walk-test"):
+		await _town_walk_test(db_path)
+	elif _opts.has("town-door-test"):
+		await _town_door_test(db_path, int(_opts["town-door-test"]))
+	elif _opts.has("host-town"):
+		await _host_town(db_path)
+	elif _opts.has("join-town"):
+		await _join_town(_opts["join-town"])
 
 
 func _quit(code: int) -> void:
@@ -98,12 +106,14 @@ func _dump_hash(db_path: String) -> void:
 		_quit(1)
 		return
 	db.exec("CREATE TABLE IF NOT EXISTS player_inventory (player_id INTEGER NOT NULL, item_id INTEGER NOT NULL, quantity INTEGER NOT NULL, PRIMARY KEY (player_id, item_id))")
+	db.exec("CREATE TABLE IF NOT EXISTS door_states (building_id INTEGER NOT NULL, door_index INTEGER NOT NULL, open INTEGER NOT NULL, PRIMARY KEY (building_id, door_index))")
 	var table_order := {
 		"world_state": "id", "regions": "id", "buildings": "id", "containers": "id",
 		"item_catalog": "id", "container_items": "container_id, item_id",
 		"npc_groups": "id", "group_inventory": "group_id, item_id",
 		"noise_events": "id", "hordes": "id", "event_log": "id",
 		"player_inventory": "player_id, item_id",
+		"door_states": "building_id, door_index",
 	}
 	var ctx := HashingContext.new()
 	ctx.start(HashingContext.HASH_SHA256)
@@ -333,10 +343,13 @@ func _join_house(ip: String) -> void:
 		stats.loot = await Net.loot_update
 		break
 
-	# Door round-trip: request a toggle, confirm the host broadcasts it back.
-	Net.request_toggle_door(0)
+	# Door round-trip: request an absolute door state, confirm the host stores
+	# it in the database and broadcasts it back (doors are (building, index)
+	# keyed since M3).
+	var house_bid := int(Net.house_manifest.building_id)
+	Net.request_toggle_door(house_bid, 0, true)
 	var toggled = await Net.door_toggled
-	stats.door_toggle = { "door": toggled[0], "open": toggled[1] }
+	stats.door_toggle = { "building": toggled[0], "door": toggled[1], "open": toggled[2] }
 
 	if _opts.has("screenshot"):
 		# Face the lawn where the bot host walks its circle.
@@ -355,3 +368,270 @@ func _take_screenshot(delay: float, path: String) -> void:
 	var image := get_viewport().get_texture().get_image()
 	image.save_png(path)
 	print("CliRunner: screenshot saved to %s" % path)
+
+
+# ------------------------------------------------------- milestone 3 modes
+
+func _streamer() -> StreamingManager:
+	var scene := get_tree().current_scene
+	if scene == null:
+		return null
+	return scene.get_node_or_null("Streamer")
+
+
+func _parse_vec2(text: String) -> Vector2:
+	var parts := text.split(",")
+	return Vector2(float(parts[0]), float(parts[1]))
+
+
+## --host-town --db=P [--spawn=x,z] [--bot-walk=x,z,x,z...] [--quit-after=S]
+##             [--screenshot=P --after=S] — hosts the streaming town.
+func _host_town(db_path: String) -> void:
+	if not SimClock.load_world(db_path):
+		_quit(1)
+		return
+	if _opts.has("spawn"):
+		var s := _parse_vec2(_opts["spawn"])
+		Net.spawn_hints[1] = Vector3(s.x, 0.3, s.y)
+	Net.bot_mode = _opts.has("bot") or _opts.has("bot-walk")
+	if Net.host_town() != OK:
+		_quit(1)
+		return
+	get_tree().change_scene_to_file("res://scenes/town.tscn")
+	SimClock.set_speed(SimClock.Speed.NORMAL)
+	await get_tree().create_timer(1.5).timeout
+	if _opts.has("bot-walk"):
+		var player := get_tree().current_scene.get_node_or_null("Players/1")
+		if player != null:
+			var raw := (_opts["bot-walk"] as String).split(",")
+			var waypoints := []
+			for i in range(0, raw.size() - 1, 2):
+				waypoints.append(Vector3(float(raw[i]), 0.3, float(raw[i + 1])))
+			player.bot_waypoints = waypoints
+	if _opts.has("ping"):
+		await get_tree().create_timer(3.0).timeout
+		var ping_id := int(_opts["ping"])
+		get_tree().current_scene.ping_building(ping_id)
+		var me := get_tree().current_scene.get_node_or_null("Players/1")
+		if me != null and SimClock.world != null and SimClock.world.buildings.has(ping_id):
+			var pb: Dictionary = SimClock.world.buildings[ping_id]
+			var to_target := Vector3(pb.x, 0, pb.y) - me.global_position
+			me.rotation.y = atan2(-to_target.x, -to_target.z)
+		if _opts.has("show-map"):
+			get_tree().current_scene.show_map(true)
+	if _opts.has("screenshot"):
+		await _take_screenshot(float(_opts.get("after", "6")), _opts["screenshot"])
+	if _opts.has("loot-nearby"):
+		# The host player loots too (two-district acceptance: both instances
+		# drain the one database simultaneously).
+		await get_tree().create_timer(12.0).timeout
+		var me := get_tree().current_scene.get_node_or_null("Players/1")
+		var best_cid := -1
+		var best_d := 1e18
+		for bid in SimClock.world.buildings:
+			var bb: Dictionary = SimClock.world.buildings[bid]
+			var d: float = Vector2(bb.x - me.global_position.x, bb.y - me.global_position.z).length()
+			if d < best_d:
+				for cid in bb.container_ids:
+					if not SimClock.world.containers[cid].items.is_empty():
+						best_d = d
+						best_cid = cid
+						break
+		if best_cid != -1:
+			var item_id: int = SimClock.world.containers[best_cid].items.keys()[0]
+			Net.request_take(best_cid, item_id, 1)
+			print("HOSTLOOT container=%d item=%d" % [best_cid, item_id])
+	if _opts.has("quit-after"):
+		var deadline := Time.get_ticks_msec() + int(float(_opts["quit-after"]) * 1000.0)
+		while Time.get_ticks_msec() < deadline:
+			await get_tree().create_timer(5.0).timeout
+			var s := _streamer()
+			var body := get_tree().current_scene.get_node_or_null("Players/1")
+			if s != null and body != null:
+				print("CliRunner: pos=(%.0f, %.0f) %s" % [body.global_position.x,
+					body.global_position.z, JSON.stringify(s.stats)])
+		var final := _streamer()
+		if final != null:
+			print("TOWNSTATS " + JSON.stringify(final.stats))
+		print("CliRunner: town host shutting down at tick %d" % SimClock.world.current_tick)
+		_quit(0 if _flush_and_close() else 1)
+
+
+## --town-walk-test --db=P --from=x,z --to=x,z [--quit-after=S]
+## The acceptance walk: bot sprints the route while streaming stats collect;
+## exits non-zero if any building was late or assembly blew the budget hard.
+func _town_walk_test(db_path: String) -> void:
+	var from := _parse_vec2(_opts.get("from", "1650,1650"))
+	var to := _parse_vec2(_opts.get("to", "450,450"))
+	_opts["spawn"] = "%f,%f" % [from.x, from.y]
+	if not SimClock.load_world(db_path):
+		_quit(1)
+		return
+	Net.spawn_hints[1] = Vector3(from.x, 0.3, from.y)
+	Net.bot_mode = true
+	if Net.host_town() != OK:
+		_quit(1)
+		return
+	get_tree().change_scene_to_file("res://scenes/town.tscn")
+	SimClock.set_speed(SimClock.Speed.NORMAL)
+	await get_tree().create_timer(2.0).timeout
+	var player := get_tree().current_scene.get_node_or_null("Players/1")
+	if player == null:
+		_quit(1)
+		return
+	player.bot_waypoints = [Vector3(to.x, 0.3, to.y)]
+	var timeout := float(_opts.get("quit-after", "420"))
+	var deadline := Time.get_ticks_msec() + int(timeout * 1000.0)
+	while Time.get_ticks_msec() < deadline:
+		await get_tree().create_timer(5.0).timeout
+		var s := _streamer()
+		print("CliRunner: pos=(%.2f, %.2f, %.2f) wp=%d full=%d proxy=%d queue=%d asm_worst=%.2f" %
+			[player.global_position.x, player.global_position.y, player.global_position.z,
+			player.bot_waypoints.size(), s.stats.full, s.stats.proxy, s.stats.queue, s.stats.asm_worst_ms])
+		if player.bot_waypoints.is_empty():
+			break
+	var s := _streamer()
+	var result: Dictionary = s.stats.duplicate()
+	result["arrived"] = player.bot_waypoints.is_empty()
+	result["end_pos"] = [player.global_position.x, player.global_position.z]
+	print("WALKTEST " + JSON.stringify(result))
+	SimClock.close_world()
+	var ok: bool = result.arrived and result.late_assemblies == 0
+	_quit(0 if ok else 1)
+
+
+## --town-door-test=BID --db=P — open a door, stream the building out by
+## walking away, return, verify the door is still open (database round-trip).
+func _town_door_test(db_path: String, building_id: int) -> void:
+	if not SimClock.load_world(db_path):
+		_quit(1)
+		return
+	var b: Dictionary = SimClock.world.buildings.get(building_id, {})
+	if b.is_empty():
+		print(JSON.stringify({ "error": "no such building" }))
+		_quit(1)
+		return
+	var near := Vector3(b.x + 14.0, 0.3, b.y + 14.0)
+	Net.spawn_hints[1] = near
+	if Net.host_town() != OK:
+		_quit(1)
+		return
+	get_tree().change_scene_to_file("res://scenes/town.tscn")
+	SimClock.set_speed(SimClock.Speed.NORMAL)
+	await get_tree().create_timer(2.0).timeout
+	var result := { "building": building_id, "assembled": false, "initial_open": null,
+		"set_open": false, "streamed_out": false, "reassembled": false, "door_open_after": null }
+
+	var ok := await _wait_full(building_id, 30.0)
+	result.assembled = ok
+	if ok:
+		var door := _streamer().door_node(building_id, 0)
+		result.initial_open = door.is_open
+		# Host path applies synchronously (db write + local signal in the same
+		# call) — awaiting the signal here would deadlock, it already fired.
+		Net.request_toggle_door(building_id, 0, true)
+		await get_tree().create_timer(0.2).timeout
+		result.set_open = _streamer().door_node(building_id, 0).is_open
+
+		# Walk far enough that the building streams out.
+		var player := get_tree().current_scene.get_node_or_null("Players/1")
+		player.position = Vector3(b.x + 300.0, 0.3, b.y + 300.0)
+		var waited := 0.0
+		while _streamer().records[building_id].state != StreamingManager.STATE_NONE and waited < 20.0:
+			await get_tree().create_timer(0.5).timeout
+			waited += 0.5
+		result.streamed_out = _streamer().records[building_id].state == StreamingManager.STATE_NONE
+
+		# Return; the rebuilt door must come back open from the database.
+		player.position = near
+		result.reassembled = await _wait_full(building_id, 30.0)
+		if result.reassembled:
+			result.door_open_after = _streamer().door_node(building_id, 0).is_open
+
+	print(JSON.stringify(result))
+	SimClock.close_world()
+	_quit(0 if result.get("door_open_after", false) == true and result.streamed_out else 1)
+
+
+func _wait_full(building_id: int, timeout: float) -> bool:
+	var waited := 0.0
+	while waited < timeout:
+		var s := _streamer()
+		if s != null and s.is_full(building_id):
+			return true
+		await get_tree().create_timer(0.5).timeout
+		waited += 0.5
+	return false
+
+
+## --join-town=IP [--spawn=x,z] [--loot] [--check-door=BID] [--goto=x,z]
+##               [--hash-check=BID] [--watch=S] [--screenshot=P --after=S]
+func _join_town(ip: String) -> void:
+	var stats := { "town": false, "scene": "", "own_player": false, "remote_players": 0,
+		"manifests": 0, "full_buildings": 0, "loot": {}, "door_check": null,
+		"goto_full": -1, "hash_match": null }
+	if _opts.has("spawn"):
+		var s := _parse_vec2(_opts["spawn"])
+		Net.pending_spawn_hint = Vector3(s.x, 0.3, s.y)
+	Net.join(ip)
+	var waited := 0.0
+	while Net.mode != "town" and waited < 12.0:
+		await get_tree().create_timer(0.4).timeout
+		waited += 0.4
+	stats.town = Net.mode == "town"
+	if not stats.town:
+		print(JSON.stringify(stats))
+		_quit(2)
+		return
+	await get_tree().create_timer(float(_opts.get("watch", "10"))).timeout
+
+	var scene := get_tree().current_scene
+	stats.scene = scene.name
+	var players := scene.get_node_or_null("Players")
+	if players != null:
+		stats.own_player = players.has_node(str(multiplayer.get_unique_id()))
+		for child in players.get_children():
+			if child.name != str(multiplayer.get_unique_id()):
+				stats.remote_players += 1
+	stats.manifests = Net.building_manifests.size()
+	stats.full_buildings = _streamer().stats.full
+
+	if _opts.has("loot"):
+		for bid in Net.building_manifests:
+			var containers: Array = Net.building_manifests[bid].containers
+			if containers.is_empty():
+				continue
+			Net.request_open_container(int(containers[0][0]))
+			var opened = await Net.loot_opened
+			var contents: Array = opened[2]
+			if contents.is_empty():
+				continue
+			Net.request_take(int(containers[0][0]), int(contents[0][0]), 1)
+			stats.loot = await Net.loot_update
+			break
+
+	if _opts.has("check-door"):
+		var bid := int(_opts["check-door"])
+		if await _wait_full(bid, 30.0):
+			stats.door_check = _streamer().door_node(bid, 0).is_open
+
+	if _opts.has("goto"):
+		var g := _parse_vec2(_opts["goto"])
+		var own := players.get_node_or_null(str(multiplayer.get_unique_id()))
+		own.position = Vector3(g.x, 0.3, g.y)
+		await get_tree().create_timer(12.0).timeout
+		stats.goto_full = _streamer().stats.full
+
+	if _opts.has("hash-check"):
+		var bid := int(_opts["hash-check"])
+		if await _wait_full(bid, 30.0):
+			var local_hash: String = _streamer().records[bid].plan_result.report.hash
+			Net.request_plan_hash(bid)
+			var reply = await Net.plan_hash_received
+			stats.hash_match = { "building": bid, "local": local_hash, "host": reply[1],
+				"match": local_hash == reply[1] }
+
+	if _opts.has("screenshot"):
+		await _take_screenshot(float(_opts.get("after", "1")), _opts["screenshot"])
+	print(JSON.stringify(stats))
+	_quit(0)

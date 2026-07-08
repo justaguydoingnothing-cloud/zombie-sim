@@ -1,0 +1,15 @@
+{
+	"id": "gas_storage",
+	"size": [2, 4],
+	"windows": [],
+	"slots": [
+		{ "model": "barrel", "pos": [0.7, 0.8], "rot": 0, "p": 0.9 },
+		{ "model": "barrel", "pos": [1.5, 0.7], "rot": 0, "p": 0.8 },
+		{ "model": "barrel", "pos": [1.0, 1.7], "rot": 0, "p": 0.6 },
+		{ "model": "box-large", "pos": [3.0, 1.0], "rot": 15, "p": 0.8 },
+		{ "model": "box", "pos": [3.2, 2.2], "rot": 340, "p": 0.7 },
+		{ "model": "box-open", "pos": [0.8, 6.8], "rot": 100, "p": 0.6 },
+		{ "model": "resource-planks", "pos": [2.6, 7.2], "rot": 15, "p": 0.5 },
+		{ "model": "chest", "pos": [3.3, 6.9], "rot": 290, "p": 0.4 }
+	]
+}

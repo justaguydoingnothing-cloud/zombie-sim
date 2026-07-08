@@ -129,3 +129,14 @@ CREATE TABLE IF NOT EXISTS player_inventory (
     quantity  INTEGER NOT NULL,
     PRIMARY KEY (player_id, item_id)
 );
+
+-- Door states (Milestone 3). Streamed geometry is a disposable view of the
+-- database; a door someone opened must survive the building streaming out.
+-- Rows exist only for doors that have been touched — scenario defaults from
+-- the deterministic assembler apply otherwise. Host-authoritative.
+CREATE TABLE IF NOT EXISTS door_states (
+    building_id INTEGER NOT NULL REFERENCES buildings(id),
+    door_index  INTEGER NOT NULL,
+    open        INTEGER NOT NULL,
+    PRIMARY KEY (building_id, door_index)
+);
