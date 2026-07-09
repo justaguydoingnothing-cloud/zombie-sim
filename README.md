@@ -1,4 +1,4 @@
-# Zombie Sim — Milestones 1–3
+# Zombie Sim — Milestones 1–4
 
 Untitled co-op zombie survival simulation. Milestone 1 built the **headless
 world simulation**: a procedurally generated town whose state ticks forward on
@@ -14,6 +14,13 @@ close in) and dissolve behind them, streets/props fill the space between,
 supermarkets/pharmacies/gas stations join houses as enterable types, door
 states persist in the database across streaming, and each player gets an
 independent host-computed streaming bubble against the one shared world.
+Milestone 4 gave **the dead bodies**: ambient density and hordes embody as
+physical zombies near players (and dissolve back — one population, two
+views, exactly conserved down to each logged kill), with sight/hearing
+perception, noise-driven escalation through the same M1 pipeline scavengers
+use, sneak/shove/crowbar verbs, grab/downed/co-op-revive states, a hearing
+indicator enforcing the telegraphing law, and host-side distance validation
+on every interaction.
 
 See [docs/DESIGN.md](docs/DESIGN.md) for architecture decisions, including
 THE GRID LAW for building modules and the assets register convention in
@@ -61,5 +68,13 @@ Everything is drivable without a window (`godot --headless --path . -- <args>`):
 --join-town=IP [--spawn=x,z] [--loot] join the town; optional checks:
     [--check-door=BID] [--goto=x,z] [--hash-check=BID]
 --town-walk-test --db=P --from --to   the streaming acceptance walk + stats
+    [--no-zombies]                    (streaming isolated from the dead)
 --town-door-test=BID --db=PATH        door persists across stream-out/in
+--zombie-audit --db=PATH              conservation identity, headless
+--z-stealth | --z-noise | --z-combat  M4 acceptance battery: sneak past,
+--z-grab | --z-horde | --z-telegraph  escalate, loot-and-kill, pile/revive,
+                                      cap+feed-in, audible-before-visible
 ```
+
+In the town: **F** shove, **LMB** swing the crowbar (loot one first),
+**Space** mash to break grabs, hold **E** to revive a downed partner.

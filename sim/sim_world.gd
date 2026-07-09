@@ -34,6 +34,8 @@ var hordes := {}          # horde_id -> {x, y, size, target_x, target_y, has_tar
 
 var player_inventories := {}   # player_id -> {item_id: qty} — players drain the same pool
 var door_states := {}          # building_id -> {door_index: open} — only doors ever touched
+var initial_zombies := 0.0     # fixed at worldgen; the conservation baseline for the dead
+var zombies_killed := 0        # permanent decrements, each with an event-log row
 
 var pending_log: Array = []    # event rows not yet flushed: {tick, event_type, message, data}
 var log_seq := 0               # total events ever logged (db rows + pending)
@@ -165,12 +167,20 @@ func load_from_db(p_db_path: String) -> bool:
 	if not db.open(db_path):
 		return false
 
+	# Pre-M4 worlds lack the zombie accounting columns; add them in place.
+	if int(db.scalar("SELECT COUNT(*) FROM pragma_table_info('world_state') WHERE name='initial_zombies'", [], 0)) == 0:
+		db.exec("ALTER TABLE world_state ADD COLUMN initial_zombies REAL NOT NULL DEFAULT 0")
+		db.exec("ALTER TABLE world_state ADD COLUMN zombies_killed INTEGER NOT NULL DEFAULT 0")
+		db.exec("UPDATE world_state SET initial_zombies = (SELECT COALESCE(SUM(zombie_density),0) FROM regions) + (SELECT COALESCE(SUM(size),0) FROM hordes) + (SELECT COALESCE(SUM(drifters),0) FROM noise_events)")
+
 	var ws: Dictionary = db.rows("SELECT * FROM world_state WHERE id = 1")[0]
 	current_tick = ws.current_tick
 	world_seed = ws.world_seed
 	days_since_outbreak = ws.days_since_outbreak
 	next_noise_id = ws.next_noise_id
 	next_horde_id = ws.next_horde_id
+	initial_zombies = float(ws.initial_zombies)
+	zombies_killed = int(ws.zombies_killed)
 	rng.state = ws.rng_state
 
 	items.clear()
@@ -254,8 +264,9 @@ func flush_to_db() -> bool:
 		return false
 	db.begin()
 
-	db.exec("UPDATE world_state SET current_tick = ?, days_since_outbreak = ?, ingame_datetime = ?, rng_state = ?, next_noise_id = ?, next_horde_id = ? WHERE id = 1",
-		[current_tick, days_since_outbreak, datetime_string(), rng.state, next_noise_id, next_horde_id])
+	db.exec("UPDATE world_state SET current_tick = ?, days_since_outbreak = ?, ingame_datetime = ?, rng_state = ?, next_noise_id = ?, next_horde_id = ?, initial_zombies = ?, zombies_killed = ? WHERE id = 1",
+		[current_tick, days_since_outbreak, datetime_string(), rng.state, next_noise_id, next_horde_id,
+		initial_zombies, zombies_killed])
 
 	db.exec("UPDATE regions SET zombie_density = 0")
 	for region_id in regions:
@@ -492,6 +503,71 @@ func assembly_manifest(building_id: int) -> Dictionary:
 		"containers": container_list,
 		"doors": door_overrides(building_id),
 	}
+
+
+# ---------------------------------------------- zombie embodiment accounting
+# The embodiment law mirrors the streaming law: this sim remains the only
+# authority on how many zombies exist. The ZombieDirector (host scene layer)
+# draws counts out when embodying near players and returns survivors on
+# dissolution; embodied bodies are simply counts that currently live outside
+# these fields. Kills decrement permanently. No rng is consumed here, so the
+# sim's determinism contract is untouched.
+
+func draw_ambient(region_id: int, amount: float) -> float:
+	if not regions.has(region_id) or amount <= 0.0:
+		return 0.0
+	var drawn: float = minf(amount, regions[region_id].density)
+	regions[region_id].density -= drawn
+	return drawn
+
+
+func draw_horde(horde_id: int, amount: float) -> float:
+	if not hordes.has(horde_id) or amount <= 0.0:
+		return 0.0
+	var drawn: float = minf(amount, hordes[horde_id].size)
+	hordes[horde_id].size -= drawn
+	return drawn
+
+
+## Dissolution folding rule (see DESIGN.md): survivors return to their source
+## horde if it still exists, otherwise to the region nearest their position.
+## Positions are forgotten; counts never are.
+func return_zombies(source_kind: String, source_id: int, amount: float, x: float, y: float) -> void:
+	if amount <= 0.0:
+		return
+	if source_kind == "horde" and hordes.has(source_id):
+		hordes[source_id].size += amount
+		return
+	if source_kind == "region" and regions.has(source_id):
+		regions[source_id].density += amount
+		return
+	regions[nearest_region_id(x, y)].density += amount
+
+
+## A kill while embodied permanently decrements the population it came from
+## (the count was already drawn out; it just never returns).
+func kill_zombie(source_kind: String, source_id: int, player_id: int, x: float, y: float) -> void:
+	zombies_killed += 1
+	log_event("kill", "Survivor %d killed a zombie at (%.0f, %.0f) (%s %d). Total killed: %d." %
+		[player_id, x, y, source_kind, source_id, zombies_killed],
+		{ "player": player_id, "source": source_kind, "source_id": source_id })
+
+
+## Abstract-side terms of the conservation identity (embodied is the
+## director's term; headless audits see embodied == 0).
+func zombie_totals() -> Dictionary:
+	var ambient := 0.0
+	for region_id in regions:
+		ambient += regions[region_id].density
+	var horde_total := 0.0
+	for horde_id in hordes:
+		horde_total += hordes[horde_id].size
+	var drifting := 0.0
+	for ev in noise_events:
+		drifting += ev.drifters
+	return { "initial": initial_zombies, "ambient": ambient, "hordes": horde_total,
+		"drifters": drifting, "killed": zombies_killed,
+		"abstract_sum": ambient + horde_total + drifting }
 
 
 # -------------------------------------------------------------- inspection

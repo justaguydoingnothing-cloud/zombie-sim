@@ -6,6 +6,9 @@ extends Node3D
 
 var _streamer: StreamingManager
 var _players: Node3D
+var _zombies: Node3D
+var _bus: NoiseBus
+var _director: ZombieDirector
 var _map: TownMap
 var _overlay: StreamOverlay
 var _spawn_count := 0
@@ -43,8 +46,21 @@ func _ready() -> void:
 	_streamer.setup(static_data.buildings, buildings_root, _players, Net.is_authority())
 	_streamer.building_full.connect(_on_building_full)
 
+	_zombies = Node3D.new()
+	_zombies.name = "Zombies"
+	add_child(_zombies)
+
 	Net.door_toggled.connect(_on_door_toggled)
 	if Net.is_authority():
+		_bus = NoiseBus.new()
+		_bus.name = "NoiseBus"
+		_bus.players_node = _players
+		add_child(_bus)
+		if not Net.no_zombies:
+			_director = ZombieDirector.new()
+			_director.name = "ZombieDirector"
+			add_child(_director)
+			_director.setup(_bus, _players, _zombies, _streamer)
 		Net.client_scene_ready.connect(_on_client_ready)
 		multiplayer.peer_disconnected.connect(_despawn_player)
 		_spawn_player(1)
@@ -59,6 +75,7 @@ func _ready() -> void:
 	_map.ping_requested.connect(_on_ping)
 	_overlay = StreamOverlay.new()
 	_overlay.streamer = _streamer
+	_overlay.director = _director
 	add_child(_overlay)
 
 
@@ -69,6 +86,23 @@ func _on_client_ready(peer_id: int) -> void:
 	for existing in _players.get_children():
 		_rpc_spawn_player.rpc_id(peer_id, str(existing.name).to_int(), existing.position)
 	_spawn_player(peer_id)
+	if _director != null:
+		Net.send_zombie_roster(peer_id, _director.roster())
+
+
+## Client-side zombie body creation (host broadcasts spawn/roster).
+func spawn_zombie_remote(data: Dictionary) -> void:
+	if _zombies.has_node("Z%d" % int(data.id)):
+		return
+	var zombie := Zombie.new()
+	zombie.zombie_id = int(data.id)
+	zombie.name = "Z%d" % zombie.zombie_id
+	zombie.variant = int(data.variant)
+	zombie.tint = float(data.tint)
+	zombie.position = data.pos
+	zombie.rotation.y = float(data.yaw)
+	zombie.sync_yaw = float(data.yaw)
+	_zombies.add_child(zombie, true)
 
 
 func _spawn_player(peer_id: int) -> void:
@@ -133,6 +167,12 @@ func _on_door_toggled(building_id: int, door_index: int, open: bool) -> void:
 	var door := _streamer.door_node(building_id, door_index)
 	if door != null:
 		BuildingAssembler.apply_door_state(door, open)
+	# Doors are loud: feed both the moment-scale AI hearing and the sim
+	# pipeline (host only; the bus exists only there).
+	if _bus != null and SimClock.world != null and SimClock.world.buildings.has(building_id):
+		var b: Dictionary = SimClock.world.buildings[building_id]
+		var at := door.global_position if door != null else Vector3(b.x, 0, b.y)
+		_bus.emit_loud(at, 16.0, "door", float(SimClock.world.p("door_noise")))
 
 
 func _on_ping(building_id: int, world_pos: Vector2) -> void:

@@ -22,7 +22,11 @@ Quaternius pieces were needed yet (Quaternius remains the designated fallback
 for gaps). Milestone 3 added three Furniture Kit pieces (checkout counters and
 a wide shelf gondola) for the commercial interiors — probed via
 tools/asset_probe.gd before any template referenced them, per THE GRID LAW.
-Each kit folder keeps the kit's own `LICENSE.txt` alongside the models.
+Milestone 4 added Quaternius' Zombie Apocalypse Kit zombies (CC0 per the pack
+page): self-contained animated glTFs (Idle/Walk/Run/Attack/HitReact/Death/
+Crawl clips embedded), so the planned Mixamo pipeline was not needed — noted
+in DESIGN.md. Each kit folder keeps the kit's own `LICENSE.txt` alongside
+the models.
 
 ## Register
 
@@ -82,6 +86,10 @@ Each kit folder keeps the kit's own `LICENSE.txt` alongside the models.
 | kenney_furniture/wallWindow.glb | https://kenney.nl/assets/furniture-kit | Kenney | CC0 |
 | kenney_furniture/wallWindowSlide.glb | https://kenney.nl/assets/furniture-kit | Kenney | CC0 |
 | kenney_furniture/washer.glb | https://kenney.nl/assets/furniture-kit | Kenney | CC0 |
+| quaternius_zombies/Zombie_Basic.gltf | https://quaternius.com/packs/zombieapocalypsekit.html | Quaternius | CC0 |
+| quaternius_zombies/Zombie_Chubby.gltf | https://quaternius.com/packs/zombieapocalypsekit.html | Quaternius | CC0 |
+| quaternius_zombies/Zombie_Ribcage.gltf | https://quaternius.com/packs/zombieapocalypsekit.html | Quaternius | CC0 |
+| quaternius_zombies/Zombie_Arm.gltf | https://quaternius.com/packs/zombieapocalypsekit.html | Quaternius | CC0 |
 | kenney_survival/barrel.glb | https://kenney.nl/assets/survival-kit | Kenney | CC0 |
 | kenney_survival/box.glb | https://kenney.nl/assets/survival-kit | Kenney | CC0 |
 | kenney_survival/box-large.glb | https://kenney.nl/assets/survival-kit | Kenney | CC0 |

@@ -27,11 +27,23 @@ const MOUSE_SENSITIVITY := 0.0022
 ## stamina from it later.
 var is_sprinting := false
 var is_crouching := false
+var is_downed := false      # replicated; remote players see it and can revive
 var sync_pitch := 0.0       # replicated so remote heads tilt
+
+# Milestone 4 placeholder-tier states (no health values anywhere — see DESIGN).
+var grab_count := 0
+var _struggle_cooldown := 0.0
+var _revive_target: PlayerController = null
+var _revive_hold := 0.0
+var _viewmodel: Node3D
+var _swing_tween: Tween
 
 var bot_mode := false       # CLI: auto-walk for MP/streaming acceptance
 var bot_waypoints: Array = []   # world positions; walked in order, then idle
 var bot_speed := 6.0
+var bot_crouch := false     # CLI: sneak profile for stealth acceptance
+var bot_avoid_zombies := false   # CLI: route around visible zombies (careful movement)
+var _bot_avoid_cooldown := 0.0
 var _bot_angle := 0.0
 var _bot_last_pos := Vector3.ZERO
 var _bot_stuck_timer := 0.0
@@ -84,7 +96,7 @@ func _init() -> void:
 	_sync = MultiplayerSynchronizer.new()
 	_sync.name = "Sync"
 	var config := SceneReplicationConfig.new()
-	for property in [".:position", ".:rotation", ".:sync_pitch", ".:is_crouching", ".:is_sprinting"]:
+	for property in [".:position", ".:rotation", ".:sync_pitch", ".:is_crouching", ".:is_sprinting", ".:is_downed"]:
 		var path := NodePath(property)
 		config.add_property(path)
 		# Code-added properties default to spawn-only; watch them continuously.
@@ -114,6 +126,17 @@ func _ready() -> void:
 		_hud = preload("res://player/hud.gd").new()
 		_hud.setup(self)
 		add_child(_hud)
+		_build_viewmodel()
+		Net.downed_changed.connect(func(down: bool):
+			is_downed = down
+			grab_count = 0 if down else grab_count)
+		Net.grab_state_changed.connect(func(count: int, _presses: int): grab_count = count)
+		Net.respawn_at.connect(func(pos: Vector3):
+			position = pos
+			is_downed = false
+			grab_count = 0)
+		Net.action_result.connect(_on_action_result)
+		Net.weapon_state_changed.connect(func(has: bool): _viewmodel.visible = has)
 		if not bot_mode:
 			Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
 	else:
@@ -143,6 +166,12 @@ func _unhandled_input(event: InputEvent) -> void:
 		Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
 	elif event.is_action_pressed("interact"):
 		_try_interact()
+	elif event.is_action_pressed("shove") and not is_downed and grab_count == 0:
+		Net.request_shove()
+		_play_shove_anim()
+	elif event.is_action_pressed("attack") and Input.mouse_mode == Input.MOUSE_MODE_CAPTURED \
+			and not is_downed and grab_count == 0:
+		Net.request_attack()
 
 
 func _physics_process(delta: float) -> void:
@@ -155,6 +184,34 @@ func _physics_process(delta: float) -> void:
 	if bot_mode:
 		_bot_walk(delta)
 		return
+
+	_struggle_cooldown -= delta
+	if is_downed:
+		# Downed: on the ground, immobile, camera alive.
+		velocity.x = 0
+		velocity.z = 0
+		if not is_on_floor():
+			velocity.y -= GRAVITY * delta
+		head.position.y = lerpf(head.position.y, 0.45, 0.2)
+		head.rotation.z = lerp_angle(head.rotation.z, 0.5, 0.15)
+		move_and_slide()
+		return
+	head.rotation.z = lerp_angle(head.rotation.z, 0.0, 0.2)
+
+	if grab_count > 0:
+		# Grabbed: movement locks; mash jump to struggle free.
+		velocity.x = 0
+		velocity.z = 0
+		if not is_on_floor():
+			velocity.y -= GRAVITY * delta
+		if Input.is_action_just_pressed("jump") and _struggle_cooldown <= 0.0:
+			_struggle_cooldown = 0.08
+			Net.send_struggle()
+		move_and_slide()
+		_update_aim()
+		return
+
+	_tick_revive_hold(delta)
 
 	if not is_on_floor():
 		velocity.y -= GRAVITY * delta
@@ -196,8 +253,15 @@ func _update_aim() -> void:
 	query.exclude = [get_rid()]
 	var hit := get_world_3d().direct_space_state.intersect_ray(query)
 	var target: Interactable = null
+	var revive_target: PlayerController = null
 	if hit and hit.collider is Interactable and hit.collider.kind != "":
 		target = hit.collider
+	elif hit and hit.collider is PlayerController and hit.collider.is_downed:
+		revive_target = hit.collider
+	if revive_target != _revive_target:
+		_revive_target = revive_target
+		if _hud != null:
+			_hud.set_prompt("[hold E] Revive survivor" if _revive_target != null else "")
 	if target != _aimed:
 		if _aimed != null and is_instance_valid(_aimed):
 			_aimed.set_highlighted(false)
@@ -208,13 +272,85 @@ func _update_aim() -> void:
 
 
 func _try_interact() -> void:
-	if _aimed == null or not is_instance_valid(_aimed):
+	if _aimed != null and is_instance_valid(_aimed):
+		match _aimed.kind:
+			"container":
+				Net.request_open_container(_aimed.target_id)
+			"door":
+				Net.request_toggle_door(_aimed.building_id, _aimed.target_id, not _aimed.is_open)
+
+
+## Revive: hold interact while aiming at a downed player.
+func _tick_revive_hold(delta: float) -> void:
+	if _revive_target != null and is_instance_valid(_revive_target) and _revive_target.is_downed \
+			and Input.is_action_pressed("interact") \
+			and global_position.distance_to(_revive_target.global_position) < 2.6:
+		_revive_hold += delta
+		if _hud != null:
+			_hud.show_message("Reviving... %d%%" % int(_revive_hold / 3.0 * 100.0))
+		if _revive_hold >= 3.0:
+			_revive_hold = 0.0
+			Net.request_revive(str(_revive_target.name).to_int())
+	else:
+		_revive_hold = 0.0
+
+
+func _build_viewmodel() -> void:
+	# Procedural crowbar viewmodel (animation debt noted in DESIGN.md):
+	# two dark bars under the camera; swing is a tween, not a rig.
+	_viewmodel = Node3D.new()
+	_viewmodel.name = "Viewmodel"
+	var metal := StandardMaterial3D.new()
+	metal.albedo_color = Color(0.14, 0.13, 0.15)
+	var shaft := MeshInstance3D.new()
+	var shaft_mesh := BoxMesh.new()
+	shaft_mesh.size = Vector3(0.045, 0.045, 0.5)
+	shaft_mesh.material = metal
+	shaft.mesh = shaft_mesh
+	_viewmodel.add_child(shaft)
+	var hook := MeshInstance3D.new()
+	var hook_mesh := BoxMesh.new()
+	hook_mesh.size = Vector3(0.045, 0.12, 0.05)
+	hook_mesh.material = metal
+	hook.mesh = hook_mesh
+	hook.position = Vector3(0, 0.045, -0.26)
+	_viewmodel.add_child(hook)
+	_viewmodel.position = Vector3(0.32, -0.28, -0.45)
+	_viewmodel.rotation_degrees = Vector3(-8, 12, 0)
+	_viewmodel.visible = Net.has_weapon
+	first_person_rig.camera.add_child(_viewmodel)
+
+
+func _on_action_result(kind: String, flag: bool) -> void:
+	match kind:
+		"attack_windup":
+			_play_swing_anim()
+		"attack_no_weapon":
+			if _hud != null:
+				_hud.show_message("You need a weapon — find a crowbar.")
+		"attack_hit":
+			if flag and _hud != null:
+				_hud.show_message("Dropped one.")
+
+
+func _play_swing_anim() -> void:
+	if _viewmodel == null or not _viewmodel.visible:
 		return
-	match _aimed.kind:
-		"container":
-			Net.request_open_container(_aimed.target_id)
-		"door":
-			Net.request_toggle_door(_aimed.building_id, _aimed.target_id, not _aimed.is_open)
+	if _swing_tween != null:
+		_swing_tween.kill()
+	_swing_tween = create_tween()
+	# Wind-up matches the host's melee_windup, then a fast arc and recovery.
+	_swing_tween.tween_property(_viewmodel, "rotation_degrees", Vector3(38, 30, 8), 0.4)
+	_swing_tween.tween_property(_viewmodel, "rotation_degrees", Vector3(-55, -12, -6), 0.1)
+	_swing_tween.tween_property(_viewmodel, "rotation_degrees", Vector3(-8, 12, 0), 0.55)
+
+
+func _play_shove_anim() -> void:
+	if _viewmodel == null:
+		return
+	var tween := create_tween()
+	tween.tween_property(_viewmodel, "position:z", -0.62, 0.08)
+	tween.tween_property(_viewmodel, "position:z", -0.45, 0.25)
 
 
 func _bot_walk(delta: float) -> void:
@@ -232,6 +368,15 @@ func _bot_walk(delta: float) -> void:
 				return
 			target = bot_waypoints[0]
 	else:
+		if Net.mode != "house":
+			# Town bots idle when they have no route; the circling fallback
+			# is the M2 house-lawn behavior only.
+			velocity.x = 0
+			velocity.z = 0
+			if not is_on_floor():
+				velocity.y -= GRAVITY * delta
+			move_and_slide()
+			return
 		_bot_angle += delta * 0.8
 		var center := Vector3(6.0, 0, 14.0)
 		target = center + Vector3(cos(_bot_angle), 0, sin(_bot_angle)) * 3.0
@@ -239,9 +384,30 @@ func _bot_walk(delta: float) -> void:
 	direction.y = 0
 	if direction.length() > 0.1:
 		direction = direction.normalized()
-	is_sprinting = bot_speed > WALK_SPEED + 0.1
-	velocity.x = direction.x * bot_speed
-	velocity.z = direction.z * bot_speed
+
+	# Careful movement: players can SEE zombies far beyond zombie sight
+	# range; the stealth bot uses that information to route around them.
+	_bot_avoid_cooldown -= delta
+	if bot_avoid_zombies and _bot_avoid_cooldown <= 0.0 and not bot_waypoints.is_empty():
+		var zombies := get_tree().current_scene.get_node_or_null("Zombies")
+		if zombies != null:
+			for zombie in zombies.get_children():
+				if zombie.state == "dead":
+					continue
+				var to_zombie: Vector3 = zombie.global_position - global_position
+				to_zombie.y = 0
+				if to_zombie.length() < 13.0 and direction.dot(to_zombie.normalized()) > 0.25:
+					var away := -1.0 if direction.cross(to_zombie).y > 0.0 else 1.0
+					var detour := direction.rotated(Vector3.UP, deg_to_rad(75.0) * away) * 9.0
+					bot_waypoints.push_front(global_position + detour)
+					_bot_avoid_cooldown = 1.6
+					break
+
+	is_crouching = bot_crouch
+	is_sprinting = not bot_crouch and bot_speed > WALK_SPEED + 0.1
+	var effective_speed := (CROUCH_SPEED if bot_crouch else bot_speed)
+	velocity.x = direction.x * effective_speed
+	velocity.z = direction.z * effective_speed
 	if not is_on_floor():
 		velocity.y -= GRAVITY * delta
 	rotation.y = atan2(-direction.x, -direction.z)

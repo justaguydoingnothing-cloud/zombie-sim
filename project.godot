@@ -65,6 +65,14 @@ map={
 "deadzone": 0.5,
 "events": [Object(InputEventKey,"physical_keycode":77)]
 }
+shove={
+"deadzone": 0.5,
+"events": [Object(InputEventKey,"physical_keycode":70)]
+}
+attack={
+"deadzone": 0.5,
+"events": [Object(InputEventMouseButton,"button_index":1)]
+}
 
 [rendering]
 

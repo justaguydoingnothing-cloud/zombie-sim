@@ -164,8 +164,11 @@ static func generate(db_path: String, seed_value: int, params: Dictionary) -> bo
 	# --- world state ---
 	# rng_state snapshots the generator stream so the sim continues a fresh,
 	# deterministic sequence unrelated to what generation consumed.
-	db.exec("INSERT INTO world_state (id, current_tick, world_seed, days_since_outbreak, ingame_datetime, rng_state, next_noise_id, next_horde_id) VALUES (1, 0, ?, 0, 'Day 0 06:00', ?, 1, 1)",
-		[seed_value, rng.state])
+	var initial_zombies := 0.0
+	for region in regions:
+		initial_zombies += float(region.density)
+	db.exec("INSERT INTO world_state (id, current_tick, world_seed, days_since_outbreak, ingame_datetime, rng_state, next_noise_id, next_horde_id, initial_zombies, zombies_killed) VALUES (1, 0, ?, 0, 'Day 0 06:00', ?, 1, 1, ?, 0)",
+		[seed_value, rng.state, initial_zombies])
 
 	db.commit()
 	db.close()

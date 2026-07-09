@@ -37,6 +37,7 @@ var house_manifest := {}       # house mode: the single building
 var town_seed := 0             # town mode (clients need it for env generation)
 var building_manifests := {}   # client cache: bid -> manifest (doors kept live)
 var bot_mode := false          # CLI: host player auto-walks for MP acceptance
+var no_zombies := false        # CLI/dev: town session without the ZombieDirector
 var spawn_hints := {}          # host: peer -> Vector3 requested spawn
 var pending_spawn_hint := Vector3.INF  # client: hint to send with scene-ready
 
@@ -340,8 +341,18 @@ func request_take(container_id: int, item_id: int, qty: int) -> void:
 		if SimClock.world == null:
 			return
 		loot_update.emit(SimClock.world.player_take(1, container_id, item_id, qty))
+		push_weapon_state(1, _has_crowbar(1))
 	else:
 		_rpc_request_take.rpc_id(1, container_id, item_id, qty)
+
+
+func _has_crowbar(player_id: int) -> bool:
+	if SimClock.world == null:
+		return false
+	for item_id in SimClock.world.player_inventory(player_id):
+		if SimClock.world.items[item_id].name == "crowbar":
+			return true
+	return false
 
 
 ## Doors carry an ABSOLUTE target state: the requester derives it from its own
@@ -371,6 +382,9 @@ func _rpc_request_open(container_id: int) -> void:
 	if not is_authority() or SimClock.world == null:
 		return
 	var sender := multiplayer.get_remote_sender_id()
+	if SimClock.world.containers.has(container_id) \
+			and not _sender_in_range_of_building(sender, SimClock.world.containers[container_id].building_id):
+		return
 	_rpc_receive_open.rpc_id(sender, container_id,
 		SimClock.world.container_contents(container_id),
 		SimClock.world.player_carry_weight(player_id_for(sender)),
@@ -387,8 +401,15 @@ func _rpc_request_take(container_id: int, item_id: int, qty: int) -> void:
 	if not is_authority() or SimClock.world == null:
 		return
 	var sender := multiplayer.get_remote_sender_id()
-	_rpc_receive_take.rpc_id(sender,
-		SimClock.world.player_take(player_id_for(sender), container_id, item_id, qty))
+	if SimClock.world.containers.has(container_id) \
+			and not _sender_in_range_of_building(sender, SimClock.world.containers[container_id].building_id):
+		_rpc_receive_take.rpc_id(sender, { "ok": false, "reason": "Too far away.",
+			"container_id": container_id, "taken": 0, "contents": [], "carry": 0.0,
+			"carry_max": float(SimClock.world.p("player_carry_weight")) })
+		return
+	var result := SimClock.world.player_take(player_id_for(sender), container_id, item_id, qty)
+	_rpc_receive_take.rpc_id(sender, result)
+	push_weapon_state(sender, _has_crowbar(player_id_for(sender)))
 
 
 @rpc("authority", "call_remote", "reliable")
@@ -398,7 +419,7 @@ func _rpc_receive_take(result: Dictionary) -> void:
 
 @rpc("any_peer", "call_remote", "reliable")
 func _rpc_request_door(building_id: int, door_index: int, open: bool) -> void:
-	if is_authority():
+	if is_authority() and _sender_in_range_of_building(multiplayer.get_remote_sender_id(), building_id):
 		_set_door(building_id, door_index, open)
 
 
@@ -417,6 +438,241 @@ func _rpc_receive_manifest(manifest: Dictionary) -> void:
 	house_manifest = manifest
 	mode = "house"
 	manifest_received.emit()
+
+
+# ------------------------------------------------- Milestone 4: the dead
+# Zombie bodies are host-authoritative; spawn/despawn/death travel as
+# explicit RPCs (scene-ready gated), ongoing motion via per-zombie
+# synchronizers. Combat and grabs follow the standing pattern: client
+# requests, host validates against AUTHORITATIVE (synced) positions.
+
+signal action_result(kind: String, flag: bool)
+signal grab_state_changed(count: int, presses_left: int)
+signal downed_changed(is_down: bool)
+signal respawn_at(pos: Vector3)
+signal heard(pings: Array)
+signal weapon_state_changed(has_weapon: bool)
+
+var has_weapon := false   # client cache for the viewmodel
+
+
+func _scene_node(path: String) -> Node:
+	var scene := get_tree().current_scene
+	return scene.get_node_or_null(path) if scene != null else null
+
+
+func _director() -> Node:
+	return _scene_node("ZombieDirector")
+
+
+func request_shove() -> void:
+	if is_authority():
+		if _director() != null:
+			_director().do_shove(1)
+	else:
+		_rpc_request_shove.rpc_id(1)
+
+
+func request_attack() -> void:
+	if is_authority():
+		if _director() != null:
+			_director().do_attack(1)
+	else:
+		_rpc_request_attack.rpc_id(1)
+
+
+func send_struggle() -> void:
+	if is_authority():
+		if _director() != null:
+			_director().on_struggle(1)
+	else:
+		_rpc_struggle.rpc_id(1)
+
+
+func request_revive(target_peer: int) -> void:
+	if is_authority():
+		if _director() != null:
+			_director().do_revive(1, target_peer)
+	else:
+		_rpc_request_revive.rpc_id(1, target_peer)
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _rpc_request_shove() -> void:
+	if is_authority() and _director() != null:
+		_director().do_shove(multiplayer.get_remote_sender_id())
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _rpc_request_attack() -> void:
+	if is_authority() and _director() != null:
+		_director().do_attack(multiplayer.get_remote_sender_id())
+
+
+@rpc("any_peer", "call_remote", "unreliable")
+func _rpc_struggle() -> void:
+	if is_authority() and _director() != null:
+		_director().on_struggle(multiplayer.get_remote_sender_id())
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _rpc_request_revive(target_peer: int) -> void:
+	if is_authority() and _director() != null:
+		_director().do_revive(multiplayer.get_remote_sender_id(), target_peer)
+
+
+# Host → player pushes (host player short-circuits locally; departed peers
+# are silently dropped — the director may still hold state for them briefly).
+
+func _peer_alive(peer: int) -> bool:
+	return multiplayer.get_peers().has(peer)
+
+
+func push_action_result(peer: int, kind: String, flag: bool) -> void:
+	if peer == 1:
+		action_result.emit(kind, flag)
+	elif _peer_alive(peer):
+		_rpc_action_result.rpc_id(peer, kind, flag)
+
+
+func push_grab_state(peer: int, count: int, presses_left: int) -> void:
+	if peer == 1:
+		grab_state_changed.emit(count, presses_left)
+	elif _peer_alive(peer):
+		_rpc_grab_state.rpc_id(peer, count, presses_left)
+
+
+func push_downed(peer: int, is_down: bool) -> void:
+	if peer == 1:
+		downed_changed.emit(is_down)
+	elif _peer_alive(peer):
+		_rpc_downed.rpc_id(peer, is_down)
+
+
+func push_respawn(peer: int, pos: Vector3) -> void:
+	if peer == 1:
+		respawn_at.emit(pos)
+	elif _peer_alive(peer):
+		_rpc_respawn.rpc_id(peer, pos)
+
+
+func push_weapon_state(peer: int, has: bool) -> void:
+	if peer == 1:
+		has_weapon = has
+		weapon_state_changed.emit(has)
+	elif _peer_alive(peer):
+		_rpc_weapon_state.rpc_id(peer, has)
+
+
+func send_heard(peer: int, pings: Array) -> void:
+	if peer == 1:
+		heard.emit(pings)
+	elif _peer_alive(peer):
+		_rpc_heard.rpc_id(peer, pings)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _rpc_action_result(kind: String, flag: bool) -> void:
+	action_result.emit(kind, flag)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _rpc_grab_state(count: int, presses_left: int) -> void:
+	grab_state_changed.emit(count, presses_left)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _rpc_downed(is_down: bool) -> void:
+	downed_changed.emit(is_down)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _rpc_respawn(pos: Vector3) -> void:
+	respawn_at.emit(pos)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _rpc_weapon_state(has: bool) -> void:
+	has_weapon = has
+	weapon_state_changed.emit(has)
+
+
+@rpc("authority", "call_remote", "unreliable")
+func _rpc_heard(pings: Array) -> void:
+	heard.emit(pings)
+
+
+# Zombie body replication (host → clients).
+
+func broadcast_zombie_spawn(data: Dictionary) -> void:
+	for peer in ready_peers:
+		if peer != 1:
+			_rpc_zombie_spawn.rpc_id(peer, data)
+
+
+func broadcast_zombie_despawn(zombie_id: int) -> void:
+	for peer in ready_peers:
+		if peer != 1:
+			_rpc_zombie_despawn.rpc_id(peer, zombie_id)
+
+
+func broadcast_zombie_dead(zombie_id: int) -> void:
+	for peer in ready_peers:
+		if peer != 1:
+			_rpc_zombie_dead.rpc_id(peer, zombie_id)
+
+
+func send_zombie_roster(peer: int, entries: Array) -> void:
+	_rpc_zombie_roster.rpc_id(peer, entries)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _rpc_zombie_spawn(data: Dictionary) -> void:
+	var scene := get_tree().current_scene
+	if scene != null and scene.has_method("spawn_zombie_remote"):
+		scene.spawn_zombie_remote(data)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _rpc_zombie_despawn(zombie_id: int) -> void:
+	var zombie := _scene_node("Zombies/Z%d" % zombie_id)
+	if zombie != null:
+		zombie.queue_free()
+
+
+@rpc("authority", "call_remote", "reliable")
+func _rpc_zombie_dead(zombie_id: int) -> void:
+	var zombie := _scene_node("Zombies/Z%d" % zombie_id)
+	if zombie != null:
+		zombie.play_death_remote()
+
+
+@rpc("authority", "call_remote", "reliable")
+func _rpc_zombie_roster(entries: Array) -> void:
+	var scene := get_tree().current_scene
+	if scene != null and scene.has_method("spawn_zombie_remote"):
+		for data in entries:
+			scene.spawn_zombie_remote(data)
+
+
+# Distance validation (M3 bite-list item, closed now that distance == danger).
+
+func _sender_in_range_of_building(sender: int, building_id: int) -> bool:
+	if mode == "house":
+		return true   # M2 scene: the one building sits at the origin, not at db coords
+	if SimClock.world == null or not SimClock.world.buildings.has(building_id):
+		return false
+	var body := _scene_node("Players/%d" % sender)
+	if body == null:
+		return false
+	var b: Dictionary = SimClock.world.buildings[building_id]
+	var limit: float = float(SimClock.world.p("interact_range_check"))
+	var ok: bool = Vector2(body.global_position.x, body.global_position.z) \
+		.distance_to(Vector2(b.x, b.y)) <= limit
+	if not ok:
+		SimClock.world.log_event("security", "Rejected out-of-range interaction from survivor %d (building %d)." %
+			[player_id_for(sender), building_id])
+	return ok
 
 
 # Debug/acceptance: compare a building's deterministic plan hash across peers.

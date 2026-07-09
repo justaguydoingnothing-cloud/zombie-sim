@@ -15,7 +15,11 @@ CREATE TABLE world_state (
     ingame_datetime     TEXT    NOT NULL DEFAULT 'Day 0 06:00',
     rng_state           INTEGER NOT NULL DEFAULT 0,
     next_noise_id       INTEGER NOT NULL DEFAULT 1,
-    next_horde_id       INTEGER NOT NULL DEFAULT 1
+    next_horde_id       INTEGER NOT NULL DEFAULT 1,
+    -- Milestone 4: conservation extends to the dead. At any instant:
+    -- ambient + hordes + drifters + embodied == initial_zombies - zombies_killed.
+    initial_zombies     REAL    NOT NULL DEFAULT 0,
+    zombies_killed      INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE regions (

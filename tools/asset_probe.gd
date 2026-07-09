@@ -4,10 +4,10 @@ extends SceneTree
 ## Run: godot --headless --path . -s tools/asset_probe.gd
 
 func _init() -> void:
-	for dir_name in ["kenney_furniture", "kenney_survival"]:
+	for dir_name in ["kenney_furniture", "kenney_survival", "quaternius_zombies"]:
 		var dir := DirAccess.open("res://assets/" + dir_name)
 		for file in dir.get_files():
-			if not file.ends_with(".glb"):
+			if not (file.ends_with(".glb") or file.ends_with(".gltf")):
 				continue
 			var scene: PackedScene = load("res://assets/%s/%s" % [dir_name, file])
 			if scene == null:

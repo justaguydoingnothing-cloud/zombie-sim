@@ -50,6 +50,20 @@ func _run() -> void:
 		await _host_house(db_path, int(_opts["host-house"]))
 	elif _opts.has("join-house"):
 		await _join_house(_opts["join-house"])
+	elif _opts.has("zombie-audit"):
+		_zombie_audit(db_path)
+	elif _opts.has("z-stealth"):
+		await _z_stealth(db_path)
+	elif _opts.has("z-noise"):
+		await _z_noise(db_path)
+	elif _opts.has("z-combat"):
+		await _z_combat(db_path)
+	elif _opts.has("z-grab"):
+		await _z_grab(db_path)
+	elif _opts.has("z-horde"):
+		await _z_horde(db_path)
+	elif _opts.has("z-telegraph"):
+		await _z_telegraph(db_path)
 	elif _opts.has("town-walk-test"):
 		await _town_walk_test(db_path)
 	elif _opts.has("town-door-test"):
@@ -370,6 +384,384 @@ func _take_screenshot(delay: float, path: String) -> void:
 	print("CliRunner: screenshot saved to %s" % path)
 
 
+## --zombie-audit: headless conservation identity check (embodied == 0 here).
+func _zombie_audit(db_path: String) -> void:
+	if not SimClock.load_world(db_path):
+		_quit(1)
+		return
+	SimClock.set_speed(SimClock.Speed.PAUSED)
+	var totals := SimClock.world.zombie_totals()
+	totals["identity_holds"] = absf(totals.initial - totals.killed - totals.abstract_sum) < 0.01
+	print(JSON.stringify(totals))
+	SimClock.world = null
+	_quit(0 if totals.identity_holds else 1)
+
+
+# ------------------------------------------------------- milestone 4 modes
+
+func _director() -> ZombieDirector:
+	var scene := get_tree().current_scene
+	return scene.get_node_or_null("ZombieDirector") if scene != null else null
+
+
+func _host_town_at(db_path: String, spawn: Vector3) -> bool:
+	if not SimClock.load_world(db_path):
+		return false
+	Net.spawn_hints[1] = spawn
+	Net.bot_mode = true
+	if Net.host_town() != OK:
+		return false
+	get_tree().change_scene_to_file("res://scenes/town.tscn")
+	SimClock.set_speed(SimClock.Speed.NORMAL)
+	return true
+
+
+func _own_player() -> PlayerController:
+	var scene := get_tree().current_scene
+	return scene.get_node_or_null("Players/1") if scene != null else null
+
+
+## --z-stealth: crouch-creep between two houses through embodied zombies;
+## acceptance = zero chases (investigates allowed).
+func _z_stealth(db_path: String) -> void:
+	var spawn := _residential_point(db_path)
+	if spawn == Vector3.INF or not await _boot_town(db_path, spawn):
+		_quit(1)
+		return
+	await get_tree().create_timer(6.0).timeout   # let embodiment settle
+	var player := _own_player()
+	player.bot_crouch = true
+	player.bot_avoid_zombies = true
+	player.bot_waypoints = [spawn + Vector3(44, 0, 0), spawn + Vector3(44, 0, 44), spawn + Vector3(0, 0, 44)]
+	var deadline := Time.get_ticks_msec() + 130000
+	while Time.get_ticks_msec() < deadline and not player.bot_waypoints.is_empty():
+		await get_tree().create_timer(2.0).timeout
+	var d := _director()
+	var states := _state_histogram()
+	var result := { "chases": d.stats.chases, "embodied": d.stats.embodied,
+		"states": states, "walked_all": player.bot_waypoints.is_empty(),
+		"audit": d.audit() }
+	print("ZSTEALTH " + JSON.stringify(result))
+	SimClock.close_world()
+	_quit(0 if d.stats.chases == 0 and result.audit.identity_holds else 1)
+
+
+## --z-noise: sprint loops and door slams in a dense district; acceptance =
+## chases started, shriek escalation, player noise rows in the sim event log.
+func _z_noise(db_path: String) -> void:
+	var spawn := _residential_point(db_path)
+	if spawn == Vector3.INF or not await _boot_town(db_path, spawn):
+		_quit(1)
+		return
+	await get_tree().create_timer(6.0).timeout
+	var player := _own_player()
+	player.bot_speed = 6.0
+	player.bot_waypoints = [spawn + Vector3(30, 0, 0), spawn, spawn + Vector3(0, 0, 30), spawn,
+		spawn + Vector3(30, 0, 0), spawn, spawn + Vector3(0, 0, 30), spawn]
+	# Slam doors of every assembled building nearby while sprinting.
+	for round in 6:
+		await get_tree().create_timer(4.0).timeout
+		var streamer := _streamer()
+		for bid in streamer.records:
+			var rec: Dictionary = streamer.records[bid]
+			if rec.state == StreamingManager.STATE_FULL and rec.doors.has(0) \
+					and rec.pos.distance_to(Vector2(player.global_position.x, player.global_position.z)) < 50.0:
+				Net.request_toggle_door(bid, 0, round % 2 == 0)
+	var d := _director()
+	var world := SimClock.world
+	var player_noise_rows := 0
+	for entry in world.pending_log:
+		if entry.event_type == "noise" and entry.message.contains("survivor"):
+			player_noise_rows += 1
+	var result := { "chases": d.stats.chases, "embodied": d.stats.embodied,
+		"states": _state_histogram(), "player_noise_rows": player_noise_rows,
+		"chase_targets": d.chase_targets, "audit": d.audit() }
+	print("ZNOISE " + JSON.stringify(result))
+	SimClock.close_world()
+	_quit(0 if d.stats.chases > 0 and player_noise_rows > 0 and result.audit.identity_holds else 1)
+
+
+## --z-combat: loot a crowbar (real container), kill zombies with wind-up
+## swings, audit the conservation identity at every step including a full
+## dissolve/re-embody cycle.
+func _z_combat(db_path: String) -> void:
+	if not SimClock.load_world(db_path):
+		_quit(1)
+		return
+	# Find a crowbar in the world (garages roll them at 20%).
+	var world := SimClock.world
+	var crowbar_id := -1
+	var crowbar_container := -1
+	var crowbar_building := -1
+	for item_id in world.items:
+		if world.items[item_id].name == "crowbar":
+			crowbar_id = item_id
+	for container_id in world.containers:
+		if world.containers[container_id].items.get(crowbar_id, 0) > 0:
+			crowbar_container = container_id
+			crowbar_building = world.containers[container_id].building_id
+			break
+	if crowbar_container == -1:
+		print(JSON.stringify({ "error": "no crowbar in this world" }))
+		_quit(2)
+		return
+	var b: Dictionary = world.buildings[crowbar_building]
+	SimClock.world = null   # _boot_town reloads cleanly
+	if not await _boot_town(db_path, Vector3(b.x + 10, 0.3, b.y + 10)):
+		_quit(1)
+		return
+	world = SimClock.world
+	await get_tree().create_timer(6.0).timeout
+
+	var audits := []
+	var d := _director()
+	audits.append(d.audit())
+
+	# Acquire the weapon as loot through the host-validated path.
+	var take := world.player_take(1, crowbar_container, crowbar_id, 1)
+	Net.push_weapon_state(1, true)
+	var got_crowbar: bool = take.ok
+
+	# Hunt: teleport at zombies and swing until three kills.
+	var kills_before: int = world.zombies_killed
+	var deadline := Time.get_ticks_msec() + 90000
+	while world.zombies_killed - kills_before < 3 and Time.get_ticks_msec() < deadline:
+		var player := _own_player()
+		var nearest := _nearest_zombie(player.global_position)
+		if nearest == null:
+			await get_tree().create_timer(1.0).timeout
+			continue
+		if player.global_position.distance_to(nearest.global_position) > 1.5:
+			player.global_position = nearest.global_position \
+				+ (player.global_position - nearest.global_position).normalized() * 1.4
+		var to_zombie: Vector3 = nearest.global_position - player.global_position
+		player.rotation.y = atan2(-to_zombie.x, -to_zombie.z)
+		d.do_attack(1)
+		await get_tree().create_timer(0.65).timeout
+	audits.append(d.audit())
+	var kills: int = world.zombies_killed - kills_before
+
+	# Dissolution cycle: leave, let bodies fold back, return, re-audit.
+	_own_player().global_position += Vector3(250, 0, 250)
+	await get_tree().create_timer(4.0).timeout
+	audits.append(d.audit())
+	var embodied_after_leave: int = d.stats.embodied
+	_own_player().global_position -= Vector3(250, 0, 250)
+	await get_tree().create_timer(6.0).timeout
+	audits.append(d.audit())
+
+	var all_hold := true
+	for audit in audits:
+		if not audit.identity_holds:
+			all_hold = false
+	var kill_rows := 0
+	for entry in world.pending_log:
+		if entry.event_type == "kill":
+			kill_rows += 1
+	var result := { "got_crowbar": got_crowbar, "kills": kills, "kill_rows": kill_rows,
+		"embodied_after_leave": embodied_after_leave, "audits": audits, "all_identities_hold": all_hold }
+	print("ZCOMBAT " + JSON.stringify(result))
+	SimClock.close_world()
+	_quit(0 if got_crowbar and kills >= 3 and kill_rows >= kills and all_hold else 1)
+
+
+## --z-grab: get grabbed and break free; get piled and go down; timeout
+## respawns with inventory intact (placeholder death rules).
+func _z_grab(db_path: String) -> void:
+	var spawn := _residential_point(db_path)
+	print("ZGRAB: spawn at (%.0f, %.0f)" % [spawn.x, spawn.z])
+	if spawn == Vector3.INF or not await _boot_town(db_path, spawn):
+		_quit(1)
+		return
+	print("ZGRAB: town booted")
+	await get_tree().create_timer(6.0).timeout
+	var d := _director()
+	var player := _own_player()
+	print("ZGRAB: settled, embodied=%d" % d.stats.embodied)
+	var result := { "grabbed": false, "freed": false, "downed": false, "respawned": false }
+
+	# One zombie grabs; struggle free.
+	var zombie := _nearest_zombie(player.global_position)
+	if zombie != null:
+		zombie.global_position = player.global_position + Vector3(0.8, 0, 0)
+		zombie.state = "chase"
+		zombie._target_peer = 1
+		zombie._lost_timer = 5.0   # armed chase, exactly as perception would set it
+		var to_player: Vector3 = player.global_position - zombie.global_position
+		zombie.rotation.y = atan2(-to_player.x, -to_player.z)
+		await get_tree().create_timer(1.5).timeout
+		result.grabbed = d._grabs.has(1)
+		for i in 12:
+			d.on_struggle(1)
+			await get_tree().create_timer(0.05).timeout
+		result.freed = not d._grabs.has(1)
+
+	# Three latch: down. Then shorten the timeout and verify respawn.
+	var latched := 0
+	for candidate in get_tree().current_scene.get_node("Zombies").get_children():
+		if candidate.state != "dead" and latched < 3:
+			candidate.global_position = player.global_position + Vector3(0.7 * (latched + 1) - 1.4, 0, 0.6)
+			if d.try_grab(candidate, 1):
+				latched += 1
+	result.downed = d.is_downed(1)
+	if result.downed:
+		d._downed[1].timer = 2.0
+		await get_tree().create_timer(3.5).timeout
+		result.respawned = not d.is_downed(1)
+	result["audit"] = d.audit()
+	print("ZGRAB " + JSON.stringify(result))
+	SimClock.close_world()
+	_quit(0 if result.grabbed and result.freed and result.downed and result.respawned else 1)
+
+
+## --z-horde: park on a horde, verify cap + feed-in + frame budget at 60+.
+func _z_horde(db_path: String) -> void:
+	if not SimClock.load_world(db_path):
+		_quit(1)
+		return
+	var best_id := -1
+	var best_size := 0.0
+	for horde_id in SimClock.world.hordes:
+		if SimClock.world.hordes[horde_id].size > best_size:
+			best_size = SimClock.world.hordes[horde_id].size
+			best_id = horde_id
+	if best_id == -1:
+		print(JSON.stringify({ "error": "no hordes in this world; fast-forward first" }))
+		_quit(2)
+		return
+	var horde: Dictionary = SimClock.world.hordes[best_id]
+	var at := Vector3(horde.x + 20, 0.3, horde.y + 20)
+	SimClock.world = null
+	if not await _boot_town(db_path, at):
+		_quit(1)
+		return
+	var d := _director()
+	await get_tree().create_timer(12.0).timeout
+	var samples := []
+	var kills := 0
+	for i in 10:
+		await get_tree().create_timer(2.0).timeout
+		samples.append(d.stats.embodied)
+		# Kill a couple mid-run so the feed-in has slots to fill.
+		if i == 4 or i == 6:
+			var player := _own_player()
+			var nearest := _nearest_zombie(player.global_position)
+			if nearest != null:
+				nearest.apply_hit(Vector3.FORWARD)
+				nearest.apply_hit(Vector3.FORWARD)
+				if nearest.apply_hit(Vector3.FORWARD):
+					d._on_zombie_killed(nearest, 1)
+					kills += 1
+	var s := _streamer()
+	var result := { "horde_id": best_id, "horde_size_initial": best_size,
+		"embodied_samples": samples, "max_embodied": d.stats.max_embodied,
+		"cap": 70, "kills_during": kills,
+		"ai_per_frame": d.stats.ai_per_frame, "perception_per_frame": d.stats.perception_per_frame,
+		"worst_frame_ms": s.stats.worst_frame_ms, "asm_worst_ms": s.stats.asm_worst_ms,
+		"audit": d.audit() }
+	print("ZHORDE " + JSON.stringify(result))
+	SimClock.close_world()
+	var ok: bool = result.max_embodied >= 55 and result.max_embodied <= 70 and result.audit.identity_holds
+	_quit(0 if ok else 1)
+
+
+## --z-telegraph: an interior zombie must be heard through the door before it
+## can possibly be seen.
+func _z_telegraph(db_path: String) -> void:
+	var spawn := _residential_point(db_path)
+	if spawn == Vector3.INF or not await _boot_town(db_path, spawn):
+		_quit(1)
+		return
+	await get_tree().create_timer(5.0).timeout
+	var streamer := _streamer()
+	var player := _own_player()
+	var target_bid := -1
+	for bid in streamer.records:
+		var rec: Dictionary = streamer.records[bid]
+		if rec.state == StreamingManager.STATE_FULL \
+				and rec.pos.distance_to(Vector2(player.global_position.x, player.global_position.z)) < 40.0:
+			target_bid = bid
+			break
+	var d := _director()
+	if target_bid == -1 or not d.debug_spawn_interior(target_bid):
+		print(JSON.stringify({ "error": "no assembled building for interior spawn" }))
+		_quit(2)
+		return
+	var heard := { "count": 0 }
+	Net.heard.connect(func(pings: Array):
+		for ping in pings:
+			if str(ping[2]).begins_with("zombie"):
+				heard.count += 1)
+	# Creep to just outside the building's front wall and wait, listening.
+	var rec: Dictionary = streamer.records[target_bid]
+	var size: Array = rec.plan_result.report.size
+	player.bot_crouch = true
+	player.bot_waypoints = [Vector3(rec.pos.x, 0.3, rec.pos.y + float(size[1]) + 3.0)]
+	await get_tree().create_timer(25.0).timeout
+	var result := { "building": target_bid, "heard_zombie_pings": heard.count,
+		"zombie_states": _state_histogram(), "audit": d.audit() }
+	print("ZTELEGRAPH " + JSON.stringify(result))
+	SimClock.close_world()
+	_quit(0 if heard.count > 0 and result.audit.identity_holds else 1)
+
+
+func _boot_town(db_path: String, spawn: Vector3) -> bool:
+	if not _host_town_at(db_path, spawn):
+		return false
+	await get_tree().create_timer(2.0).timeout
+	return _own_player() != null
+
+
+## The residential district farthest from any horde — tests that need calm
+## streets (stealth, grab choreography) start here; the horde test goes the
+## other way on purpose.
+func _residential_point(db_path: String) -> Vector3:
+	var db := SimDB.new()
+	if not db.open(db_path):
+		return Vector3.INF
+	var regions := db.rows("SELECT center_x, center_y FROM regions WHERE kind='residential'")
+	var hordes := db.rows("SELECT x, y FROM hordes")
+	db.close()
+	if regions.is_empty():
+		return Vector3.INF
+	var best: Dictionary = regions[0]
+	var best_dist := -1.0
+	for region in regions:
+		var nearest := 1e18
+		for horde in hordes:
+			nearest = minf(nearest, Vector2(region.center_x - horde.x, region.center_y - horde.y).length())
+		if nearest > best_dist:
+			best_dist = nearest
+			best = region
+	return Vector3(float(best.center_x) + 8.0, 0.3, float(best.center_y) + 8.0)
+
+
+func _nearest_zombie(pos: Vector3) -> Zombie:
+	var zombies := get_tree().current_scene.get_node_or_null("Zombies")
+	if zombies == null:
+		return null
+	var best: Zombie = null
+	var best_dist := 1e9
+	for zombie in zombies.get_children():
+		if zombie.state == "dead":
+			continue
+		var dist: float = pos.distance_to(zombie.global_position)
+		if dist < best_dist:
+			best_dist = dist
+			best = zombie
+	return best
+
+
+func _state_histogram() -> Dictionary:
+	var histogram := {}
+	var zombies := get_tree().current_scene.get_node_or_null("Zombies")
+	if zombies == null:
+		return histogram
+	for zombie in zombies.get_children():
+		histogram[zombie.state] = int(histogram.get(zombie.state, 0)) + 1
+	return histogram
+
+
 # ------------------------------------------------------- milestone 3 modes
 
 func _streamer() -> StreamingManager:
@@ -421,6 +813,13 @@ func _host_town(db_path: String) -> void:
 			get_tree().current_scene.show_map(true)
 	if _opts.has("screenshot"):
 		await _take_screenshot(float(_opts.get("after", "6")), _opts["screenshot"])
+	if _opts.has("self-down-after"):
+		# MP revive acceptance: the host player goes down on cue.
+		await get_tree().create_timer(float(_opts["self-down-after"])).timeout
+		var dd := _director()
+		if dd != null:
+			dd._go_down(1)
+			print("CliRunner: host self-downed for revive test")
 	if _opts.has("loot-nearby"):
 		# The host player loots too (two-district acceptance: both instances
 		# drain the one database simultaneously).
@@ -453,6 +852,12 @@ func _host_town(db_path: String) -> void:
 		var final := _streamer()
 		if final != null:
 			print("TOWNSTATS " + JSON.stringify(final.stats))
+		var d := _director()
+		if d != null:
+			var zstats: Dictionary = d.stats.duplicate()
+			zstats["chase_targets"] = d.chase_targets
+			zstats["audit"] = d.audit()
+			print("ZSTATS " + JSON.stringify(zstats))
 		print("CliRunner: town host shutting down at tick %d" % SimClock.world.current_tick)
 		_quit(0 if _flush_and_close() else 1)
 
@@ -464,6 +869,7 @@ func _town_walk_test(db_path: String) -> void:
 	var from := _parse_vec2(_opts.get("from", "1650,1650"))
 	var to := _parse_vec2(_opts.get("to", "450,450"))
 	_opts["spawn"] = "%f,%f" % [from.x, from.y]
+	Net.no_zombies = _opts.has("no-zombies")
 	if not SimClock.load_world(db_path):
 		_quit(1)
 		return
@@ -511,6 +917,7 @@ func _town_door_test(db_path: String, building_id: int) -> void:
 		print(JSON.stringify({ "error": "no such building" }))
 		_quit(1)
 		return
+	Net.no_zombies = _opts.has("no-zombies")
 	var near := Vector3(b.x + 14.0, 0.3, b.y + 14.0)
 	Net.spawn_hints[1] = near
 	if Net.host_town() != OK:
@@ -614,6 +1021,42 @@ func _join_town(ip: String) -> void:
 		var bid := int(_opts["check-door"])
 		if await _wait_full(bid, 30.0):
 			stats.door_check = _streamer().door_node(bid, 0).is_open
+
+	# Distance validation: deliberately loot something across town; the host
+	# must reject it and log a security row.
+	if _opts.has("far-loot"):
+		Net.request_take(int(_opts["far-loot"]), 1, 1)
+		var rejected = await Net.loot_update
+		stats.far_loot = { "ok": rejected.get("ok"), "reason": rejected.get("reason", "") }
+
+	# Co-op revive: walk to the downed host and bring them back up.
+	if _opts.has("revive-host"):
+		var host_body = players.get_node_or_null("1")
+		var own_body = players.get_node_or_null(str(multiplayer.get_unique_id()))
+		if host_body != null and own_body != null:
+			var waited_down := 0.0
+			while host_body.get("is_downed") != true and waited_down < 30.0:
+				await get_tree().create_timer(0.5).timeout
+				waited_down += 0.5
+			stats.saw_host_downed = host_body.get("is_downed") == true
+			own_body.position = host_body.global_position + Vector3(1.2, 0, 0)
+			await get_tree().create_timer(3.5).timeout   # the hold
+			Net.request_revive(1)
+			await get_tree().create_timer(2.0).timeout
+			stats.host_revived = host_body.get("is_downed") == false
+
+	# MP perception: this client sprints a loud loop while the host player
+	# sneaks; the host reports which of us the street chased.
+	if _opts.has("sprint-loop"):
+		var own := players.get_node_or_null(str(multiplayer.get_unique_id()))
+		if own != null:
+			own.bot_speed = 6.0
+			own.bot_waypoints = [own.global_position + Vector3(24, 0, 0),
+				own.global_position + Vector3(24, 0, 24), own.global_position + Vector3(0, 0, 24),
+				own.global_position]
+			own.bot_mode = true
+			await get_tree().create_timer(25.0).timeout
+			stats.sprint_loop_done = true
 
 	if _opts.has("goto"):
 		var g := _parse_vec2(_opts["goto"])
