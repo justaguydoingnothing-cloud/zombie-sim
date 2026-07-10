@@ -118,6 +118,17 @@ multi-level nav. Do not import, author, or prototype toward multi-floor
 without a design-channel decision; a stair asset in the register implies
 promises nothing else in the project keeps.
 
+PRODUCER RULING (2026-07-10): a producer-commissioned two-story pilot
+exists on the unmerged branch `pipeline/pilot-2story-wide-2doors` as
+REFERENCE MATERIAL ONLY — for art direction, materials, decay layers,
+windows/doors, decals, vegetation, story props, and future modular-kit
+research. It never merges: monolithic building meshes are incompatible
+with the modular assembler (streaming determinism, container binding,
+door persistence, nav all depend on the 2 m module system). Multi-floor
+remains fenced until a deliberate design-channel decision scopes the
+systems work (vertical cells, stairs, multi-level nav, streaming, floor
+plans, persistence, planner support).
+
 ---
 
 ## DIRECTION (not yet law): palette and visual identity
