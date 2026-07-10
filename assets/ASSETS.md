@@ -97,3 +97,5 @@ the models.
 | kenney_survival/chest.glb | https://kenney.nl/assets/survival-kit | Kenney | CC0 |
 | kenney_survival/resource-planks.glb | https://kenney.nl/assets/survival-kit | Kenney | CC0 |
 | decals/urban_decay_atlas_v001.png | original - this project | Codex | project original |
+| Environment/Buildings/Pilot_2Story_Wide_2Doors/Source/Original/2Story_Wide_2Doors_Base.blend | https://quaternius.com/packs/ultimatetexturedbuildings.html | Quaternius | CC0 1.0 - verified 2026-07-10; attribution optional but appreciated |
+| Environment/Buildings/Pilot_2Story_Wide_2Doors/Export/Pilot_2Story_Wide_2Doors.glb | https://quaternius.com/packs/ultimatetexturedbuildings.html | Quaternius / Codex pipeline derivative | CC0 1.0 - verified 2026-07-10; attribution optional but appreciated |
