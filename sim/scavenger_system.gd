@@ -156,6 +156,11 @@ func _desire_profile(world: SimWorld, g: Dictionary) -> Dictionary:
 			"weight": float(cv.ammo) * (1.0 + g.aggression * 3.0),
 			"open": (g.aggression >= 0.35 or hoarder) and have.ammo < ammo_target,
 		},
+		# Weapons (M5): wanted like ammo — by the aggressive and the greedy.
+		"weapon": {
+			"weight": float(cv.weapon) * (1.0 + g.aggression * 2.0),
+			"open": g.aggression >= 0.35 or hoarder,
+		},
 	}
 	for category in ["fuel", "tool", "comfort"]:
 		profile[category] = { "weight": float(cv[category]) * 0.5 * hoard, "open": hoarder }

@@ -9,6 +9,7 @@ var _players: Node3D
 var _zombies: Node3D
 var _bus: NoiseBus
 var _director: ZombieDirector
+var _nav: NavService
 var _map: TownMap
 var _overlay: StreamOverlay
 var _spawn_count := 0
@@ -56,11 +57,19 @@ func _ready() -> void:
 		_bus.name = "NoiseBus"
 		_bus.players_node = _players
 		add_child(_bus)
+		# Navigation is host-only: zombies are the only consumers. Indoor
+		# grids follow the host's assembly bubble via the streamer signals.
+		_nav = NavService.new()
+		_nav.name = "Nav"
+		add_child(_nav)
+		_nav.setup(static_data.buildings, float(view.world_size), SimClock.world.params.tuning)
+		_streamer.building_dissolved.connect(_nav.unregister_building)
 		if not Net.no_zombies:
 			_director = ZombieDirector.new()
 			_director.name = "ZombieDirector"
 			add_child(_director)
 			_director.setup(_bus, _players, _zombies, _streamer)
+			_director.nav = _nav
 		Net.client_scene_ready.connect(_on_client_ready)
 		multiplayer.peer_disconnected.connect(_despawn_player)
 		_spawn_player(1)
@@ -134,11 +143,13 @@ func _despawn_player(peer_id: int) -> void:
 
 @rpc("authority", "call_remote", "reliable")
 func _rpc_spawn_player(peer_id: int, at: Vector3) -> void:
+	Net.capture("spawn_player", [peer_id, at])
 	_create_player(peer_id, at)
 
 
 @rpc("authority", "call_remote", "reliable")
 func _rpc_despawn_player(peer_id: int) -> void:
+	Net.capture("despawn_player", [peer_id])
 	if _players.has_node(str(peer_id)):
 		_players.get_node(str(peer_id)).queue_free()
 
@@ -153,6 +164,9 @@ func _on_building_full(building_id: int) -> void:
 	var live_doors := {}
 	if Net.is_authority():
 		live_doors = SimClock.world.door_overrides(building_id)
+		if _nav != null:
+			var rec: Dictionary = _streamer.records[building_id]
+			_nav.register_building(building_id, rec.plan_result, rec.pos)
 	else:
 		live_doors = Net.building_manifests.get(building_id, {}).get("doors", {})
 	for door_index in live_doors:
@@ -167,6 +181,8 @@ func _on_door_toggled(building_id: int, door_index: int, open: bool) -> void:
 	var door := _streamer.door_node(building_id, door_index)
 	if door != null:
 		BuildingAssembler.apply_door_state(door, open)
+	if _nav != null:
+		_nav.set_door(building_id, door_index, open)
 	# Doors are loud: feed both the moment-scale AI hearing and the sim
 	# pipeline (host only; the bus exists only there).
 	if _bus != null and SimClock.world != null and SimClock.world.buildings.has(building_id):

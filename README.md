@@ -1,4 +1,4 @@
-# Zombie Sim — Milestones 1–4
+# Zombie Sim - Milestones 1-5
 
 Untitled co-op zombie survival simulation. Milestone 1 built the **headless
 world simulation**: a procedurally generated town whose state ticks forward on
@@ -21,6 +21,18 @@ perception, noise-driven escalation through the same M1 pipeline scavengers
 use, sneak/shove/crowbar verbs, grab/downed/co-op-revive states, a hearing
 indicator enforcing the telegraphing law, and host-side distance validation
 on every interaction.
+
+Milestone 5 gave **the player a body**: no health bars anywhere -- a set of
+body locations accumulating conditions with mechanical teeth (wounds slow
+you, gate your sprint, stretch your swing), real pathfinding so zombies hunt
+through rooms to your last seen position, per-zombie hidden-roll attack
+resolution replacing the grab binary (trauma downs you now), a medical
+economy with a consumption ledger keeping conservation exact, one pistol
+whose gunshot out-shouts everything else in the noise pipeline, and the
+zombie infection chain -- a bite's consequence lives ONLY on the host,
+invisible even to the bitten player's own client, surfacing purely as
+symptoms that read identically to a curable wound infection until the fever
+breaks or doesn't. Amputation is the one mercy, and it costs.
 
 See [docs/DESIGN.md](docs/DESIGN.md) for architecture decisions, including
 THE GRID LAW for building modules and the assets register convention in
@@ -74,7 +86,20 @@ Everything is drivable without a window (`godot --headless --path . -- <args>`):
 --z-stealth | --z-noise | --z-combat  M4 acceptance battery: sneak past,
 --z-grab | --z-horde | --z-telegraph  escalate, loot-and-kill, pile/revive,
                                       cap+feed-in, audible-before-visible
+--z-pursuit --db=PATH                 indoor pursuit across 3 floor plans
+--z-attack --db=PATH                  attack resolution + condition effects
+--body-treat-test | --wound-infection-test | --bite-chain-test [--seeds=N]
+--bite-fail-test | --amputate-test [--seeds=N] | --fever-ambiguity
+                                      the body/infection battery (pure sim)
+--firearm-test --db=PATH              pistol loot, location hits, noise tier,
+                                      horde answer, ammo ledger
+--secrecy-host / --secrecy-probe=IP   two instances: prove no infection data
+                                      ever reaches a client
+--coop-med-host / --coop-med-probe=IP two instances: co-op treatment
 ```
 
-In the town: **F** shove, **LMB** swing the crowbar (loot one first),
-**Space** mash to break grabs, hold **E** to revive a downed partner.
+In the town: **F** shove, **LMB** attack with the selected slot (**1**
+melee / **2** pistol, **R** reload), **Space** mash to break grabs, hold
+**E** to revive a downed partner, hold **T** to treat yourself or the player
+under the crosshair (their wounds, your medicine), hold **X** to examine
+your own body, hold **G** (with a machete) for the amputation nobody wants.

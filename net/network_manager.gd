@@ -187,12 +187,14 @@ func _broadcast_snapshot() -> void:
 
 @rpc("authority", "call_remote", "reliable")
 func _rpc_receive_static(data: Dictionary) -> void:
+	capture("receive_static", [data])
 	world_view.apply_static(data)
 	join_succeeded.emit()
 
 
 @rpc("authority", "call_remote", "reliable")
 func _rpc_receive_town(data: Dictionary, seed_value: int) -> void:
+	capture("receive_town", [data, seed_value])
 	world_view.apply_static(data)
 	town_seed = seed_value
 	mode = "town"
@@ -201,6 +203,7 @@ func _rpc_receive_town(data: Dictionary, seed_value: int) -> void:
 
 @rpc("authority", "call_remote", "reliable")
 func _rpc_receive_snapshot(data: Dictionary) -> void:
+	capture("receive_snapshot", [data])
 	world_view.apply_snapshot(data)
 	snapshot_applied.emit()
 
@@ -214,6 +217,7 @@ func _rpc_request_inspect(kind: String, id: int) -> void:
 
 @rpc("authority", "call_remote", "reliable")
 func _rpc_receive_inspect(text: String) -> void:
+	capture("receive_inspect", [text])
 	inspect_result.emit(text)
 
 
@@ -244,6 +248,7 @@ func _rpc_scene_ready(hint: Vector3) -> void:
 
 @rpc("authority", "call_remote", "reliable")
 func _rpc_ready_set(peers: Array) -> void:
+	capture("ready_set", [peers])
 	ready_peers.clear()
 	for peer in peers:
 		ready_peers[int(peer)] = true
@@ -282,6 +287,7 @@ func notify_building_ready(building_id: int) -> void:
 
 @rpc("authority", "call_remote", "reliable")
 func _rpc_building_enter(manifest: Dictionary) -> void:
+	capture("building_enter", [manifest])
 	if manifest.is_empty():
 		return
 	var bid := int(manifest.building_id)
@@ -291,6 +297,7 @@ func _rpc_building_enter(manifest: Dictionary) -> void:
 
 @rpc("authority", "call_remote", "reliable")
 func _rpc_building_exit(building_id: int) -> void:
+	capture("building_exit", [building_id])
 	building_manifests.erase(building_id)
 
 
@@ -341,7 +348,7 @@ func request_take(container_id: int, item_id: int, qty: int) -> void:
 		if SimClock.world == null:
 			return
 		loot_update.emit(SimClock.world.player_take(1, container_id, item_id, qty))
-		push_weapon_state(1, _has_crowbar(1))
+		push_weapon_state(1, _has_crowbar(1), _has_pistol(1))
 	else:
 		_rpc_request_take.rpc_id(1, container_id, item_id, qty)
 
@@ -350,9 +357,17 @@ func _has_crowbar(player_id: int) -> bool:
 	if SimClock.world == null:
 		return false
 	for item_id in SimClock.world.player_inventory(player_id):
-		if SimClock.world.items[item_id].name == "crowbar":
+		var item_name: String = SimClock.world.items[item_id].name
+		if item_name == "crowbar" or item_name == "machete":
 			return true
 	return false
+
+
+func _has_pistol(player_id: int) -> bool:
+	if SimClock.world == null:
+		return false
+	var pistol_id: int = SimClock.world.item_id_by_name("pistol")
+	return SimClock.world.player_inventory(player_id).get(pistol_id, 0) > 0
 
 
 ## Doors carry an ABSOLUTE target state: the requester derives it from its own
@@ -393,6 +408,7 @@ func _rpc_request_open(container_id: int) -> void:
 
 @rpc("authority", "call_remote", "reliable")
 func _rpc_receive_open(container_id: int, contents: Array, carry: float, carry_max: float) -> void:
+	capture("receive_open", [container_id, contents, carry, carry_max])
 	loot_opened.emit(container_id, container_label(container_id), contents, carry, carry_max)
 
 
@@ -409,11 +425,12 @@ func _rpc_request_take(container_id: int, item_id: int, qty: int) -> void:
 		return
 	var result := SimClock.world.player_take(player_id_for(sender), container_id, item_id, qty)
 	_rpc_receive_take.rpc_id(sender, result)
-	push_weapon_state(sender, _has_crowbar(player_id_for(sender)))
+	push_weapon_state(sender, _has_crowbar(player_id_for(sender)), _has_pistol(player_id_for(sender)))
 
 
 @rpc("authority", "call_remote", "reliable")
 func _rpc_receive_take(result: Dictionary) -> void:
+	capture("receive_take", [result])
 	loot_update.emit(result)
 
 
@@ -425,6 +442,7 @@ func _rpc_request_door(building_id: int, door_index: int, open: bool) -> void:
 
 @rpc("authority", "call_remote", "reliable")
 func _rpc_door_state(building_id: int, door_index: int, open: bool) -> void:
+	capture("door_state", [building_id, door_index, open])
 	# Keep the cached manifest live so a later (re)assembly reproduces this.
 	if building_manifests.has(building_id):
 		building_manifests[building_id].doors[door_index] = open
@@ -435,6 +453,7 @@ func _rpc_door_state(building_id: int, door_index: int, open: bool) -> void:
 
 @rpc("authority", "call_remote", "reliable")
 func _rpc_receive_manifest(manifest: Dictionary) -> void:
+	capture("receive_manifest", [manifest])
 	house_manifest = manifest
 	mode = "house"
 	manifest_received.emit()
@@ -451,9 +470,22 @@ signal grab_state_changed(count: int, presses_left: int)
 signal downed_changed(is_down: bool)
 signal respawn_at(pos: Vector3)
 signal heard(pings: Array)
-signal weapon_state_changed(has_weapon: bool)
+signal weapon_state_changed(has_melee: bool, has_pistol: bool)
 
-var has_weapon := false   # client cache for the viewmodel
+var has_weapon := false   # client cache for the viewmodel (melee)
+var has_pistol := false   # client cache for the pistol slot
+
+# Secrecy audit (M5 acceptance): when enabled on a CLIENT, every payload an
+# authority RPC delivers to this machine is logged verbatim. The acceptance
+# pass greps this log to demonstrate no infection-state data ever crosses
+# the wire — symptoms only. Zero cost when disabled.
+var capture_payloads := false
+var captured: Array = []
+
+
+func capture(kind: String, payload) -> void:
+	if capture_payloads:
+		captured.append("%s %s" % [kind, JSON.stringify(payload)])
 
 
 func _scene_node(path: String) -> Node:
@@ -556,12 +588,13 @@ func push_respawn(peer: int, pos: Vector3) -> void:
 		_rpc_respawn.rpc_id(peer, pos)
 
 
-func push_weapon_state(peer: int, has: bool) -> void:
+func push_weapon_state(peer: int, melee: bool, pistol: bool) -> void:
 	if peer == 1:
-		has_weapon = has
-		weapon_state_changed.emit(has)
+		has_weapon = melee
+		has_pistol = pistol
+		weapon_state_changed.emit(melee, pistol)
 	elif _peer_alive(peer):
-		_rpc_weapon_state.rpc_id(peer, has)
+		_rpc_weapon_state.rpc_id(peer, melee, pistol)
 
 
 func send_heard(peer: int, pings: Array) -> void:
@@ -573,32 +606,39 @@ func send_heard(peer: int, pings: Array) -> void:
 
 @rpc("authority", "call_remote", "reliable")
 func _rpc_action_result(kind: String, flag: bool) -> void:
+	capture("action_result", [kind, flag])
 	action_result.emit(kind, flag)
 
 
 @rpc("authority", "call_remote", "reliable")
 func _rpc_grab_state(count: int, presses_left: int) -> void:
+	capture("grab_state", [count, presses_left])
 	grab_state_changed.emit(count, presses_left)
 
 
 @rpc("authority", "call_remote", "reliable")
 func _rpc_downed(is_down: bool) -> void:
+	capture("downed", [is_down])
 	downed_changed.emit(is_down)
 
 
 @rpc("authority", "call_remote", "reliable")
 func _rpc_respawn(pos: Vector3) -> void:
+	capture("respawn", [pos])
 	respawn_at.emit(pos)
 
 
 @rpc("authority", "call_remote", "reliable")
-func _rpc_weapon_state(has: bool) -> void:
-	has_weapon = has
-	weapon_state_changed.emit(has)
+func _rpc_weapon_state(melee: bool, pistol: bool) -> void:
+	capture("weapon_state", [melee, pistol])
+	has_weapon = melee
+	has_pistol = pistol
+	weapon_state_changed.emit(melee, pistol)
 
 
 @rpc("authority", "call_remote", "unreliable")
 func _rpc_heard(pings: Array) -> void:
+	capture("heard", [pings])
 	heard.emit(pings)
 
 
@@ -628,6 +668,7 @@ func send_zombie_roster(peer: int, entries: Array) -> void:
 
 @rpc("authority", "call_remote", "reliable")
 func _rpc_zombie_spawn(data: Dictionary) -> void:
+	capture("zombie_spawn", [data])
 	var scene := get_tree().current_scene
 	if scene != null and scene.has_method("spawn_zombie_remote"):
 		scene.spawn_zombie_remote(data)
@@ -635,6 +676,7 @@ func _rpc_zombie_spawn(data: Dictionary) -> void:
 
 @rpc("authority", "call_remote", "reliable")
 func _rpc_zombie_despawn(zombie_id: int) -> void:
+	capture("zombie_despawn", [zombie_id])
 	var zombie := _scene_node("Zombies/Z%d" % zombie_id)
 	if zombie != null:
 		zombie.queue_free()
@@ -642,6 +684,7 @@ func _rpc_zombie_despawn(zombie_id: int) -> void:
 
 @rpc("authority", "call_remote", "reliable")
 func _rpc_zombie_dead(zombie_id: int) -> void:
+	capture("zombie_dead", [zombie_id])
 	var zombie := _scene_node("Zombies/Z%d" % zombie_id)
 	if zombie != null:
 		zombie.play_death_remote()
@@ -649,6 +692,7 @@ func _rpc_zombie_dead(zombie_id: int) -> void:
 
 @rpc("authority", "call_remote", "reliable")
 func _rpc_zombie_roster(entries: Array) -> void:
+	capture("zombie_roster", [entries])
 	var scene := get_tree().current_scene
 	if scene != null and scene.has_method("spawn_zombie_remote"):
 		for data in entries:
@@ -675,6 +719,167 @@ func _sender_in_range_of_building(sender: int, building_id: int) -> bool:
 	return ok
 
 
+# ------------------------------------------------- Milestone 5: the body
+# Condition effects, impressions, appearance, treatment, firearms. The
+# pattern is unchanged: clients request, the host resolves against its own
+# truth, results come back as symptoms. THE SECRECY LAW LIVES HERE TOO:
+# nothing in this section carries infection state — the payloads are the
+# outputs of BodySystem.effects/appearance/examine_text, which speak only in
+# what a body could observe about itself or another.
+
+signal impression(text: String)                       # short diegetic line, owner only
+signal stumble_pushed(dir: Vector3)                   # camera jolt on shove-off
+signal body_state_changed(fx: Dictionary)             # owner's effect multipliers
+signal appearance_changed(peer: int, look: Dictionary)  # visible-body symptoms, everyone
+signal examine_result(text: String)                   # self-examine prose
+signal treat_result(result: Dictionary)               # treater's outcome
+
+
+func push_impression(peer: int, text: String) -> void:
+	if peer == 1:
+		impression.emit(text)
+	elif _peer_alive(peer):
+		_rpc_impression.rpc_id(peer, text)
+
+
+func push_stumble(peer: int, dir: Vector3) -> void:
+	if peer == 1:
+		stumble_pushed.emit(dir)
+	elif _peer_alive(peer):
+		_rpc_stumble.rpc_id(peer, dir)
+
+
+func push_body_state(peer: int, fx: Dictionary) -> void:
+	if peer == 1:
+		body_state_changed.emit(fx)
+	elif _peer_alive(peer):
+		_rpc_body_state.rpc_id(peer, fx)
+
+
+## The visible body is public: sweat, pallor, limps, stumbles replicate to
+## every ready peer so co-op suspicion works with no UI disclosure.
+func broadcast_appearance(body_peer: int, look: Dictionary) -> void:
+	appearance_changed.emit(body_peer, look)
+	for peer in ready_peers:
+		if peer != 1 and _peer_alive(peer):
+			_rpc_appearance.rpc_id(peer, body_peer, look)
+
+
+func request_treat(target_peer: int, item_name: String) -> void:
+	if is_authority():
+		if _director() != null:
+			_director().do_treat(1, target_peer, item_name)
+	else:
+		_rpc_request_treat.rpc_id(1, target_peer, item_name)
+
+
+func request_examine() -> void:
+	if is_authority():
+		if SimClock.world != null:
+			examine_result.emit(BodySystem.examine_text(SimClock.world, 1))
+	else:
+		_rpc_request_examine.rpc_id(1)
+
+
+func request_amputate(target_peer: int, location: String) -> void:
+	if is_authority():
+		if _director() != null:
+			_director().do_amputate(1, target_peer, location)
+	else:
+		_rpc_request_amputate.rpc_id(1, target_peer, location)
+
+
+func request_shoot() -> void:
+	if is_authority():
+		if _director() != null:
+			_director().do_shoot(1)
+	else:
+		_rpc_request_shoot.rpc_id(1)
+
+
+func request_reload() -> void:
+	if is_authority():
+		if _director() != null:
+			_director().do_reload(1)
+	else:
+		_rpc_request_reload.rpc_id(1)
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _rpc_request_treat(target_peer: int, item_name: String) -> void:
+	if is_authority() and _director() != null:
+		_director().do_treat(multiplayer.get_remote_sender_id(), target_peer, item_name)
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _rpc_request_examine() -> void:
+	if not is_authority() or SimClock.world == null:
+		return
+	var sender := multiplayer.get_remote_sender_id()
+	_rpc_examine_result.rpc_id(sender, BodySystem.examine_text(SimClock.world, player_id_for(sender)))
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _rpc_request_amputate(target_peer: int, location: String) -> void:
+	if is_authority() and _director() != null:
+		_director().do_amputate(multiplayer.get_remote_sender_id(), target_peer, location)
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _rpc_request_shoot() -> void:
+	if is_authority() and _director() != null:
+		_director().do_shoot(multiplayer.get_remote_sender_id())
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _rpc_request_reload() -> void:
+	if is_authority() and _director() != null:
+		_director().do_reload(multiplayer.get_remote_sender_id())
+
+
+@rpc("authority", "call_remote", "reliable")
+func _rpc_impression(text: String) -> void:
+	capture("impression", text)
+	impression.emit(text)
+
+
+@rpc("authority", "call_remote", "unreliable")
+func _rpc_stumble(dir: Vector3) -> void:
+	capture("stumble", dir)
+	stumble_pushed.emit(dir)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _rpc_body_state(fx: Dictionary) -> void:
+	capture("body_state", fx)
+	body_state_changed.emit(fx)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _rpc_appearance(body_peer: int, look: Dictionary) -> void:
+	capture("appearance", [body_peer, look])
+	appearance_changed.emit(body_peer, look)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _rpc_examine_result(text: String) -> void:
+	capture("examine", text)
+	examine_result.emit(text)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _rpc_treat_result(result: Dictionary) -> void:
+	capture("treat_result", result)
+	treat_result.emit(result)
+
+
+func push_treat_result(peer: int, result: Dictionary) -> void:
+	if peer == 1:
+		treat_result.emit(result)
+	elif _peer_alive(peer):
+		_rpc_treat_result.rpc_id(peer, result)
+
+
 # Debug/acceptance: compare a building's deterministic plan hash across peers.
 signal plan_hash_received(building_id: int, hash_text: String)
 
@@ -695,4 +900,5 @@ func _rpc_request_plan_hash(building_id: int) -> void:
 
 @rpc("authority", "call_remote", "reliable")
 func _rpc_receive_plan_hash(building_id: int, hash_text: String) -> void:
+	capture("receive_plan_hash", [building_id, hash_text])
 	plan_hash_received.emit(building_id, hash_text)

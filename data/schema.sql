@@ -144,3 +144,44 @@ CREATE TABLE IF NOT EXISTS door_states (
     open        INTEGER NOT NULL,
     PRIMARY KEY (building_id, door_index)
 );
+
+-- The condition stack (Milestone 5). No health bars anywhere: a player is a
+-- set of body locations accumulating conditions with mechanical effects.
+-- location: head | torso | left_arm | right_arm | left_leg | right_leg
+-- condition: scratch | laceration | bleeding | fracture | sprain | bite |
+--            wound_infection | fever | amputation
+-- (trauma is session shock, host memory only — it is not a persisted wound)
+CREATE TABLE IF NOT EXISTS player_conditions (
+    id           INTEGER PRIMARY KEY,
+    player_id    INTEGER NOT NULL,
+    location     TEXT    NOT NULL,
+    condition    TEXT    NOT NULL,
+    severity     INTEGER NOT NULL DEFAULT 1,
+    tick_applied INTEGER NOT NULL,
+    treated      INTEGER NOT NULL DEFAULT 0
+);
+
+-- The zombie infection chain (Milestone 5). HOST-ONLY TRUTH: this table is
+-- never replicated to any client, including the bitten player's own — the
+-- client knows it was bitten (the wound is a player_conditions row) but never
+-- whether the infection took. Everything a client ever sees is symptoms.
+CREATE TABLE IF NOT EXISTS infection_state (
+    player_id     INTEGER PRIMARY KEY,
+    established   INTEGER NOT NULL,             -- the immediate hidden roll's outcome
+    stage         INTEGER NOT NULL DEFAULT 0,   -- 0 incubating .. 4 terminal
+    bite_tick     INTEGER NOT NULL,
+    bite_location TEXT    NOT NULL,
+    stage_tick    INTEGER NOT NULL              -- tick of the last stage change
+);
+
+-- Consumption ledger (Milestone 5). Items may now leave the world — but only
+-- through this append-only log, so conservation stays exact:
+--   containers + groups + players + logged consumption == generation.
+CREATE TABLE IF NOT EXISTS consumption_log (
+    id       INTEGER PRIMARY KEY,
+    tick     INTEGER NOT NULL,
+    owner    TEXT    NOT NULL,                  -- 'player:N' or 'group:N'
+    item_id  INTEGER NOT NULL REFERENCES item_catalog(id),
+    quantity INTEGER NOT NULL,
+    reason   TEXT    NOT NULL                   -- 'treatment' | 'gunshot' | ...
+);

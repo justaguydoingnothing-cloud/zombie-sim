@@ -20,5 +20,9 @@
 	{ "name": "duct_tape",      "category": "tool",    "weight": 0.2,  "spoils": 0 },
 	{ "name": "whiskey",        "category": "comfort", "weight": 1.0,  "spoils": 0 },
 	{ "name": "cigarettes",     "category": "comfort", "weight": 0.05, "spoils": 0 },
-	{ "name": "playing_cards",  "category": "comfort", "weight": 0.1,  "spoils": 0 }
+	{ "name": "playing_cards",  "category": "comfort", "weight": 0.1,  "spoils": 0 },
+	{ "name": "disinfectant",   "category": "medical", "weight": 0.3,  "spoils": 0 },
+	{ "name": "splint",         "category": "medical", "weight": 0.4,  "spoils": 0 },
+	{ "name": "pistol",         "category": "weapon",  "weight": 1.1,  "spoils": 0 },
+	{ "name": "machete",        "category": "weapon",  "weight": 0.9,  "spoils": 0 }
 ]

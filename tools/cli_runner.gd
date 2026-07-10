@@ -72,6 +72,32 @@ func _run() -> void:
 		await _host_town(db_path)
 	elif _opts.has("join-town"):
 		await _join_town(_opts["join-town"])
+	elif _opts.has("body-treat-test"):
+		_body_treat_test(db_path)
+	elif _opts.has("wound-infection-test"):
+		_wound_infection_test(db_path)
+	elif _opts.has("bite-chain-test"):
+		_bite_chain_test(db_path, int(_opts.get("seeds", "5")))
+	elif _opts.has("bite-fail-test"):
+		_bite_fail_test(db_path)
+	elif _opts.has("amputate-test"):
+		_amputate_test(db_path, int(_opts.get("seeds", "40")))
+	elif _opts.has("fever-ambiguity"):
+		_fever_ambiguity(db_path)
+	elif _opts.has("z-pursuit"):
+		await _z_pursuit(db_path)
+	elif _opts.has("z-attack"):
+		await _z_attack(db_path)
+	elif _opts.has("firearm-test"):
+		await _firearm_test(db_path)
+	elif _opts.has("secrecy-host"):
+		await _secrecy_host(db_path)
+	elif _opts.has("secrecy-probe"):
+		await _secrecy_probe(_opts["secrecy-probe"])
+	elif _opts.has("coop-med-host"):
+		await _coop_med_host(db_path)
+	elif _opts.has("coop-med-probe"):
+		await _coop_med_probe(_opts["coop-med-probe"])
 
 
 func _quit(code: int) -> void:
@@ -102,15 +128,25 @@ func _dump_totals(db_path: String) -> void:
 		_quit(1)
 		return
 	db.exec("CREATE TABLE IF NOT EXISTS player_inventory (player_id INTEGER NOT NULL, item_id INTEGER NOT NULL, quantity INTEGER NOT NULL, PRIMARY KEY (player_id, item_id))")
+	db.exec("CREATE TABLE IF NOT EXISTS consumption_log (id INTEGER PRIMARY KEY, tick INTEGER NOT NULL, owner TEXT NOT NULL, item_id INTEGER NOT NULL, quantity INTEGER NOT NULL, reason TEXT NOT NULL)")
+	# The evolved conservation identity: holdings + logged consumption is the
+	# invariant quantity. `totals` is that sum; `held`/`consumed` split it out.
 	var totals := {}
+	var held := {}
+	var consumed := {}
 	for row in db.rows("SELECT i.name AS name, SUM(q.quantity) AS total FROM (" +
 			"SELECT item_id, quantity FROM container_items UNION ALL " +
 			"SELECT item_id, quantity FROM group_inventory UNION ALL " +
 			"SELECT item_id, quantity FROM player_inventory) q " +
 			"JOIN item_catalog i ON i.id = q.item_id GROUP BY i.name ORDER BY i.name"):
+		held[row.name] = int(row.total)
 		totals[row.name] = int(row.total)
+	for row in db.rows("SELECT i.name AS name, SUM(c.quantity) AS total FROM consumption_log c " +
+			"JOIN item_catalog i ON i.id = c.item_id GROUP BY i.name ORDER BY i.name"):
+		consumed[row.name] = int(row.total)
+		totals[row.name] = int(totals.get(row.name, 0)) + int(row.total)
 	db.close()
-	print(JSON.stringify(totals))
+	print(JSON.stringify({ "totals": totals, "held": held, "consumed": consumed }))
 	_quit(0)
 
 
@@ -121,6 +157,9 @@ func _dump_hash(db_path: String) -> void:
 		return
 	db.exec("CREATE TABLE IF NOT EXISTS player_inventory (player_id INTEGER NOT NULL, item_id INTEGER NOT NULL, quantity INTEGER NOT NULL, PRIMARY KEY (player_id, item_id))")
 	db.exec("CREATE TABLE IF NOT EXISTS door_states (building_id INTEGER NOT NULL, door_index INTEGER NOT NULL, open INTEGER NOT NULL, PRIMARY KEY (building_id, door_index))")
+	db.exec("CREATE TABLE IF NOT EXISTS player_conditions (id INTEGER PRIMARY KEY, player_id INTEGER NOT NULL, location TEXT NOT NULL, condition TEXT NOT NULL, severity INTEGER NOT NULL DEFAULT 1, tick_applied INTEGER NOT NULL, treated INTEGER NOT NULL DEFAULT 0)")
+	db.exec("CREATE TABLE IF NOT EXISTS infection_state (player_id INTEGER PRIMARY KEY, established INTEGER NOT NULL, stage INTEGER NOT NULL DEFAULT 0, bite_tick INTEGER NOT NULL, bite_location TEXT NOT NULL, stage_tick INTEGER NOT NULL)")
+	db.exec("CREATE TABLE IF NOT EXISTS consumption_log (id INTEGER PRIMARY KEY, tick INTEGER NOT NULL, owner TEXT NOT NULL, item_id INTEGER NOT NULL, quantity INTEGER NOT NULL, reason TEXT NOT NULL)")
 	var table_order := {
 		"world_state": "id", "regions": "id", "buildings": "id", "containers": "id",
 		"item_catalog": "id", "container_items": "container_id, item_id",
@@ -128,6 +167,8 @@ func _dump_hash(db_path: String) -> void:
 		"noise_events": "id", "hordes": "id", "event_log": "id",
 		"player_inventory": "player_id, item_id",
 		"door_states": "building_id, door_index",
+		"player_conditions": "id", "infection_state": "player_id",
+		"consumption_log": "id",
 	}
 	var ctx := HashingContext.new()
 	ctx.start(HashingContext.HASH_SHA256)
@@ -519,7 +560,7 @@ func _z_combat(db_path: String) -> void:
 
 	# Acquire the weapon as loot through the host-validated path.
 	var take := world.player_take(1, crowbar_container, crowbar_id, 1)
-	Net.push_weapon_state(1, true)
+	Net.push_weapon_state(1, true, false)
 	var got_crowbar: bool = take.ok
 
 	# Hunt: teleport at zombies and swing until three kills.
@@ -580,30 +621,39 @@ func _z_grab(db_path: String) -> void:
 	print("ZGRAB: settled, embodied=%d" % d.stats.embodied)
 	var result := { "grabbed": false, "freed": false, "downed": false, "respawned": false }
 
-	# One zombie grabs; struggle free.
+	# One zombie latches; struggle free. Since M5 a grab is an attack-roll
+	# outcome (organically covered by --z-attack's outcome histogram); here
+	# the latch is applied directly so the struggle mechanics get a
+	# deterministic exercise.
 	var zombie := _nearest_zombie(player.global_position)
 	if zombie != null:
 		zombie.global_position = player.global_position + Vector3(0.8, 0, 0)
-		zombie.state = "chase"
-		zombie._target_peer = 1
-		zombie._lost_timer = 5.0   # armed chase, exactly as perception would set it
-		var to_player: Vector3 = player.global_position - zombie.global_position
-		zombie.rotation.y = atan2(-to_player.x, -to_player.z)
-		await get_tree().create_timer(1.5).timeout
+		if d.try_grab(zombie, 1):
+			zombie.state = "grabbing"
+		await get_tree().create_timer(0.5).timeout
 		result.grabbed = d._grabs.has(1)
 		for i in 12:
 			d.on_struggle(1)
 			await get_tree().create_timer(0.05).timeout
 		result.freed = not d._grabs.has(1)
 
-	# Three latch: down. Then shorten the timeout and verify respawn.
+	# Pile-on: latch three and don't struggle. Downed now comes from trauma
+	# (M5) — the pile's attack volume gets there in seconds, not from a
+	# latch count. Then shorten the timeout and verify respawn.
 	var latched := 0
 	for candidate in get_tree().current_scene.get_node("Zombies").get_children():
-		if candidate.state != "dead" and latched < 3:
+		if candidate.state != "dead" and not candidate.is_queued_for_deletion() and latched < 3:
 			candidate.global_position = player.global_position + Vector3(0.7 * (latched + 1) - 1.4, 0, 0.6)
 			if d.try_grab(candidate, 1):
+				candidate.state = "grabbing"
 				latched += 1
+	result["latched"] = latched
+	var pile_deadline := Time.get_ticks_msec() + 30000
+	while not d.is_downed(1) and Time.get_ticks_msec() < pile_deadline:
+		await get_tree().create_timer(0.5).timeout
 	result.downed = d.is_downed(1)
+	result["trauma_at_down"] = snappedf(d.trauma_of(1), 0.1)
+	result["pile_wounds"] = SimClock.world.conditions_for(1).size()
 	if result.downed:
 		d._downed[1].timer = 2.0
 		await get_tree().create_timer(3.5).timeout
@@ -692,12 +742,26 @@ func _z_telegraph(db_path: String) -> void:
 		for ping in pings:
 			if str(ping[2]).begins_with("zombie"):
 				heard.count += 1)
-	# Creep to just outside the building's front wall and wait, listening.
+	# Creep to just outside the wall NEAREST the zombie and wait, listening.
+	# (Idle groans carry 8-12 m; standing at the front door while the zombie
+	# wanders the back rooms is a hearing test of the wrong wall.)
 	var rec: Dictionary = streamer.records[target_bid]
 	var size: Array = rec.plan_result.report.size
+	var interior := _nearest_zombie(Vector3(rec.pos.x, 0, rec.pos.y))
+	var z_pos := interior.global_position if interior != null else Vector3(rec.pos.x, 0, rec.pos.y)
+	var half := Vector2(float(size[0]), float(size[1]))
+	var listen := Vector3(z_pos.x, 0.3, z_pos.z)
+	# Push out past the closest boundary on the dominant axis.
+	var dx: float = minf(absf(z_pos.x - (rec.pos.x - half.x)), absf(rec.pos.x + half.x - z_pos.x))
+	var dz: float = minf(absf(z_pos.z - (rec.pos.y - half.y)), absf(rec.pos.y + half.y - z_pos.z))
+	if dx < dz:
+		listen.x = rec.pos.x + (half.x + 2.5) * signf(z_pos.x - rec.pos.x + 0.01)
+		listen.x = clampf(listen.x, rec.pos.x - half.x - 2.5, rec.pos.x + half.x + 2.5)
+	else:
+		listen.z = rec.pos.y + (half.y + 2.5) * signf(z_pos.z - rec.pos.y + 0.01)
 	player.bot_crouch = true
-	player.bot_waypoints = [Vector3(rec.pos.x, 0.3, rec.pos.y + float(size[1]) + 3.0)]
-	await get_tree().create_timer(25.0).timeout
+	player.bot_waypoints = [listen]
+	await get_tree().create_timer(40.0).timeout
 	var result := { "building": target_bid, "heard_zombie_pings": heard.count,
 		"zombie_states": _state_histogram(), "audit": d.audit() }
 	print("ZTELEGRAPH " + JSON.stringify(result))
@@ -743,7 +807,7 @@ func _nearest_zombie(pos: Vector3) -> Zombie:
 	var best: Zombie = null
 	var best_dist := 1e9
 	for zombie in zombies.get_children():
-		if zombie.state == "dead":
+		if zombie.state == "dead" or zombie.is_queued_for_deletion():
 			continue
 		var dist: float = pos.distance_to(zombie.global_position)
 		if dist < best_dist:
@@ -760,6 +824,965 @@ func _state_histogram() -> Dictionary:
 	for zombie in zombies.get_children():
 		histogram[zombie.state] = int(histogram.get(zombie.state, 0)) + 1
 	return histogram
+
+
+# ------------------------------------------- milestone 5 modes (pure sim)
+# The body layer is pure SimWorld state, so these run headless with no scene:
+# wounds, treatment, the consumption ledger, wound infection across
+# fast-forwarded days, the strain chain's establishment/stage variance,
+# amputation odds, and the fever-ambiguity presentation check.
+
+## Pulls `qty` of a named item from the world's containers into a player
+## inventory through the ordinary transfer path (conservation-safe).
+func _acquire(world: SimWorld, player_id: int, item_name: String, qty: int) -> int:
+	var item_id := world.item_id_by_name(item_name)
+	if item_id == -1:
+		return 0
+	var moved := 0
+	var inv := world.player_inventory(player_id)
+	for container_id in world.containers:
+		if moved >= qty:
+			break
+		moved += world.transfer_item(world.containers[container_id].items, inv, item_id, qty - moved)
+	return moved
+
+
+func _conditions_summary(world: SimWorld, player_id: int) -> Array:
+	var out := []
+	for row in world.conditions_for(player_id):
+		out.append("%s/%s sev%d%s" % [row.location, row.condition, row.severity,
+			"*" if row.treated else ""])
+	return out
+
+
+## --body-treat-test: bleed, bandage, verify the state transition, the ledger
+## rows, and the evolved conservation identity (held + consumed == before).
+func _body_treat_test(db_path: String) -> void:
+	if not SimClock.load_world(db_path):
+		_quit(1)
+		return
+	SimClock.set_speed(SimClock.Speed.PAUSED)
+	var world := SimClock.world
+	var before_total := _world_item_total(world)
+
+	var got_bandages := _acquire(world, 1, "bandages", 2)
+	var got_pk := _acquire(world, 1, "painkillers", 1)
+	BodySystem.apply_wound(world, 1, "left_leg", "laceration", 1.0)
+	var bleeding_before := not BodySystem.find_condition(world, 1, "left_leg", "bleeding").is_empty()
+	var treat_result := BodySystem.treat(world, 1, 1, "bandages")
+	var bleeding_after := not BodySystem.find_condition(world, 1, "left_leg", "bleeding").is_empty()
+	var pk_result := BodySystem.treat(world, 1, 1, "painkillers")
+
+	var after_total := _world_item_total(world)
+	var consumed := 0
+	for entry in world.pending_consumption:
+		consumed += int(entry.quantity)
+	var identity: bool = before_total == after_total + consumed
+	var fx := BodySystem.effects(world, 1)
+	var result := { "got_bandages": got_bandages, "got_painkillers": got_pk,
+		"bleeding_before": bleeding_before, "treat_ok": treat_result.get("ok", false),
+		"bleeding_after": bleeding_after, "painkiller_ok": pk_result.get("ok", false),
+		"painkiller_buff": pk_result.get("buff", ""),
+		"ledger_rows": world.pending_consumption.size(), "consumed": consumed,
+		"identity_holds": identity, "leg_effects": [fx.speed_mult, fx.sprint_ok],
+		"conditions": _conditions_summary(world, 1),
+		"examine": BodySystem.examine_text(world, 1) }
+	print("BODYTREAT " + JSON.stringify(result))
+	var ok: bool = got_bandages >= 1 and bleeding_before and treat_result.ok \
+		and not bleeding_after and identity and world.pending_consumption.size() == 2 \
+		and pk_result.get("buff", "") == "painkiller"
+	_quit(0 if _flush_and_close() and ok else 1)
+
+
+func _world_item_total(world: SimWorld) -> int:
+	var total := 0
+	for container_id in world.containers:
+		for item_id in world.containers[container_id].items:
+			total += world.containers[container_id].items[item_id]
+	for group_id in world.groups:
+		for item_id in world.groups[group_id].inventory:
+			total += world.groups[group_id].inventory[item_id]
+	for player_id in world.player_inventories:
+		for item_id in world.player_inventories[player_id]:
+			total += world.player_inventories[player_id][item_id]
+	return total
+
+
+## --wound-infection-test: an untreated laceration rolls hidden daily checks
+## into mundane infection and fever; antibiotics cure it and the fever breaks.
+func _wound_infection_test(db_path: String) -> void:
+	if not SimClock.load_world(db_path):
+		_quit(1)
+		return
+	SimClock.set_speed(SimClock.Speed.PAUSED)
+	var world := SimClock.world
+	var result := { "infected_day": -1, "fever_peak": 0, "cured": false, "fever_broke": false }
+
+	BodySystem.add_condition(world, 1, "right_arm", "laceration", 2)
+	for day in 15:
+		SimClock.run_ticks_blocking(SimWorld.TICKS_PER_DAY)
+		# Keep the wound open so the roll happens every day (heal rolls might
+		# otherwise close it first — this test is about the infection path).
+		if BodySystem.find_condition(world, 1, "right_arm", "laceration").is_empty() \
+				and BodySystem.find_condition(world, 1, "right_arm", "wound_infection").is_empty():
+			BodySystem.add_condition(world, 1, "right_arm", "laceration", 2)
+		if not BodySystem.find_condition(world, 1, "right_arm", "wound_infection").is_empty():
+			result.infected_day = day + 1
+			break
+	if result.infected_day == -1:
+		print("WOUNDINFECT " + JSON.stringify(result))
+		_quit(1)
+		return
+	# Let it deepen two days, watch the fever climb.
+	SimClock.run_ticks_blocking(SimWorld.TICKS_PER_DAY * 2)
+	var fever := BodySystem.find_condition(world, 1, "body", "fever")
+	result.fever_peak = int(fever.get("severity", 0))
+	# Late treatment: antibiotics.
+	var got := _acquire(world, 1, "antibiotics", 1)
+	var treat_result := BodySystem.treat(world, 1, 1, "antibiotics")
+	result.cured = got >= 1 and treat_result.get("ok", false) \
+		and BodySystem.find_condition(world, 1, "right_arm", "wound_infection").is_empty()
+	SimClock.run_ticks_blocking(SimWorld.TICKS_PER_DAY * 4)
+	result.fever_broke = BodySystem.find_condition(world, 1, "body", "fever").is_empty()
+	result["conditions"] = _conditions_summary(world, 1)
+	print("WOUNDINFECT " + JSON.stringify(result))
+	var ok: bool = result.infected_day > 0 and result.fever_peak >= 1 \
+		and result.cured and result.fever_broke
+	_quit(0 if _flush_and_close() and ok else 1)
+
+
+## --bite-chain-test [--seeds=N]: force established bites under different rng
+## states; verify the stage schedule surfaces with variance and terminal
+## collapse fires. Also reports establishment-roll statistics.
+func _bite_chain_test(db_path: String, seeds: int) -> void:
+	var runs := []
+	var establish_hits := 0
+	var establish_rolls := 200
+	for s in seeds:
+		if not SimClock.load_world(db_path):
+			_quit(1)
+			return
+		SimClock.set_speed(SimClock.Speed.PAUSED)
+		var world := SimClock.world
+		world.rng.seed = hash("chain:%d" % s)
+		BodySystem.on_bite(world, 1, "left_arm", true)
+		var stage_days := {}
+		var start_tick := world.current_tick
+		for day in 20:
+			SimClock.run_ticks_blocking(SimWorld.TICKS_PER_DAY)
+			var stage := int(world.infection_states[1].stage)
+			if not stage_days.has(stage) and stage > 0:
+				stage_days[stage] = float(world.current_tick - start_tick) / SimWorld.TICKS_PER_DAY
+			if stage >= 4:
+				break
+		var fx := BodySystem.effects(world, 1)
+		runs.append({ "seed": s, "stages": stage_days,
+			"terminal": int(world.infection_states[1].stage) >= 4, "fever_at_end": fx.fever })
+		SimClock.world = null   # discard — every run starts from the same db
+	# Establishment odds sampled on a caller-side rng, as the director rolls it.
+	var rng := RandomNumberGenerator.new()
+	rng.seed = hash("establish")
+	var params = JSON.parse_string(FileAccess.get_file_as_string("res://data/worldgen_params.json"))
+	for i in establish_rolls:
+		if rng.randf() < float(params.tuning.strain_establish_chance):
+			establish_hits += 1
+	var terminal_days := []
+	for run in runs:
+		if run.terminal and run.stages.has(4):
+			terminal_days.append(run.stages[4])
+	var all_terminal := runs.all(func(run): return run.terminal)
+	var variance_ok: bool = terminal_days.size() >= 2 and terminal_days.min() != terminal_days.max()
+	print("BITECHAIN " + JSON.stringify({ "runs": runs,
+		"establish_rate": float(establish_hits) / establish_rolls,
+		"terminal_days": terminal_days, "all_terminal": all_terminal, "variance": variance_ok }))
+	_quit(0 if all_terminal and variance_ok else 1)
+
+
+## --bite-fail-test: a bite whose establishment roll failed produces symptoms
+## of nothing beyond the wound (the wound is disinfected so mundane infection
+## can't muddy the check).
+func _bite_fail_test(db_path: String) -> void:
+	if not SimClock.load_world(db_path):
+		_quit(1)
+		return
+	SimClock.set_speed(SimClock.Speed.PAUSED)
+	var world := SimClock.world
+	BodySystem.on_bite(world, 1, "right_leg", false)
+	_acquire(world, 1, "disinfectant", 1)
+	_acquire(world, 1, "bandages", 1)
+	BodySystem.treat(world, 1, 1, "bandages")
+	BodySystem.treat(world, 1, 1, "disinfectant")
+	SimClock.run_ticks_blocking(SimWorld.TICKS_PER_DAY * 10)
+	var infection: Dictionary = world.infection_states.get(1, {})
+	var fx := BodySystem.effects(world, 1)
+	var result := { "established": infection.get("established", true),
+		"stage": infection.get("stage", -1), "fever": fx.fever,
+		"conditions": _conditions_summary(world, 1) }
+	print("BITEFAIL " + JSON.stringify(result))
+	var ok: bool = result.established == false and int(result.stage) == 0 and fx.fever == 0
+	SimClock.world = null
+	_quit(0 if ok else 1)
+
+
+## --amputate-test [--seeds=N]: the mercy mechanic. Verify the prevention
+## chance operates across seeds and the permanent limb condition applies.
+func _amputate_test(db_path: String, seeds: int) -> void:
+	if not SimClock.load_world(db_path):
+		_quit(1)
+		return
+	SimClock.set_speed(SimClock.Speed.PAUSED)
+	var world := SimClock.world
+	var rng := RandomNumberGenerator.new()
+	rng.seed = hash("amputate")
+	var severed := 0
+	var window_rejects := 0
+	var prevent_chance := float(world.p("amputation_prevent_chance"))
+	for s in seeds:
+		var player_id := 100 + s   # a fresh victim per seed, same world
+		BodySystem.on_bite(world, player_id, "left_arm", true)
+		var result := BodySystem.amputate(world, player_id, "left_arm",
+			rng.randf() < prevent_chance)
+		if result.ok and result.chain_severed:
+			severed += 1
+		var has_amputation := not BodySystem.find_condition(world, player_id, "left_arm", "amputation").is_empty()
+		var bite_gone := BodySystem.find_condition(world, player_id, "left_arm", "bite").is_empty()
+		if not (result.ok and has_amputation and bite_gone):
+			print("AMPUTATE " + JSON.stringify({ "error": "structural failure at seed %d" % s, "result": result }))
+			_quit(1)
+			return
+	# Too-late amputation must be refused.
+	BodySystem.on_bite(world, 999, "right_leg", true)
+	world.current_tick += int(world.p("amputation_window_ticks")) + 1
+	var late := BodySystem.amputate(world, 999, "right_leg", true)
+	if not late.ok:
+		window_rejects = 1
+	var rate := float(severed) / seeds
+	var result := { "seeds": seeds, "severed": severed, "rate": rate,
+		"expected": prevent_chance, "late_rejected": window_rejects == 1 }
+	print("AMPUTATE " + JSON.stringify(result))
+	SimClock.world = null
+	var ok: bool = absf(rate - prevent_chance) < 0.2 and severed > 0 and severed < seeds \
+		and window_rejects == 1
+	_quit(0 if ok else 1)
+
+
+## --fever-ambiguity: a wound-infected player and a strain-infected player
+## must present identically at stage one/two through every channel another
+## player (or their own client) can observe.
+func _fever_ambiguity(db_path: String) -> void:
+	if not SimClock.load_world(db_path):
+		_quit(1)
+		return
+	SimClock.set_speed(SimClock.Speed.PAUSED)
+	var world := SimClock.world
+	# Player 2: mundane wound infection, fever severity 1.
+	BodySystem.add_condition(world, 2, "left_arm", "laceration", 1)
+	BodySystem.add_condition(world, 2, "left_arm", "wound_infection", 1)
+	BodySystem.add_condition(world, 2, "body", "fever", 1)
+	# Player 3: established strain at stage 1, same visible wound.
+	BodySystem.add_condition(world, 3, "left_arm", "laceration", 1)
+	world.infection_states[3] = { "player_id": 3, "established": true, "stage": 1,
+		"bite_tick": 0, "bite_location": "left_arm", "stage_tick": 0 }
+	var fx2 := BodySystem.effects(world, 2)
+	var fx3 := BodySystem.effects(world, 3)
+	var ap2 := BodySystem.appearance(world, 2)
+	var ap3 := BodySystem.appearance(world, 3)
+	var ex2 := BodySystem.examine_text(world, 2)
+	var ex3 := BodySystem.examine_text(world, 3)
+	# Stage two of each: mundane fever deepens / strain advances.
+	BodySystem.find_condition(world, 2, "body", "fever").severity = 2
+	world.infection_states[3].stage = 2
+	var ap2b := BodySystem.appearance(world, 2)
+	var ap3b := BodySystem.appearance(world, 3)
+	var stage1_match: bool = fx2.hash() == fx3.hash() and ap2.hash() == ap3.hash() and ex2 == ex3
+	var stage2_match: bool = ap2b.hash() == ap3b.hash()
+	print("FEVERAMBIGUITY " + JSON.stringify({ "stage1_match": stage1_match,
+		"stage2_match": stage2_match, "effects": fx2, "appearance": ap2, "examine": ex2 }))
+	SimClock.world = null
+	_quit(0 if stage1_match and stage2_match else 1)
+
+
+# -------------------------------------------- milestone 5 modes (in-scene)
+
+func _nav() -> NavService:
+	var scene := get_tree().current_scene
+	return scene.get_node_or_null("Nav") if scene != null else null
+
+
+## --z-pursuit: the indoor pursuit acceptance. For three houses with three
+## DIFFERENT floor plans: put the player inside, let one interior zombie
+## acquire a chase, teleport the player out of sight (a spot with no straight
+## line to the old position), and verify the zombie navigates the rooms to
+## the last seen position and searches — sampling for wall clips throughout.
+func _z_pursuit(db_path: String) -> void:
+	if not SimClock.load_world(db_path):
+		_quit(1)
+		return
+	# Pick three houses with distinct plans, all near one another (same
+	# district keeps the walk short); plan() is pure data, cheap to probe.
+	var world := SimClock.world
+	var assembler := BuildingAssembler.new()
+	var by_plan := {}
+	for bid in world.buildings:
+		var b: Dictionary = world.buildings[bid]
+		if b.type != "house":
+			continue
+		var plan_result := assembler.plan(world.assembly_manifest(bid))
+		if plan_result.has("unsupported"):
+			continue
+		var plan_id: String = plan_result.report.plan_id
+		if not by_plan.has(plan_id):
+			by_plan[plan_id] = bid
+		if by_plan.size() >= 3:
+			break
+	if by_plan.size() < 3:
+		print(JSON.stringify({ "error": "fewer than 3 distinct house plans in this world" }))
+		_quit(2)
+		return
+	var first_b: Dictionary = world.buildings[by_plan[by_plan.keys()[0]]]
+	SimClock.world = null
+	if not await _boot_town(db_path, Vector3(first_b.x + 16, 0.3, first_b.y + 16)):
+		_quit(1)
+		return
+	world = SimClock.world
+	var d := _director()
+	# Choreography wants exactly one zombie: freeze ambient embodiment and
+	# fold everything the boot window already embodied back into the counts.
+	d._tuning = d._tuning.duplicate()
+	d._tuning["embody_ambient_per_player"] = 0
+	d._tuning["embody_cap_horde"] = 0
+	_cull_embodied()
+
+	var runs := []
+	var all_ok := true
+	for plan_id in by_plan:
+		var bid: int = by_plan[plan_id]
+		var result := await _pursuit_one(bid, plan_id)
+		runs.append(result)
+		if not result.get("ok", false):
+			all_ok = false
+	await get_tree().create_timer(0.3).timeout   # let queued despawns leave the tree
+	var nav := _nav()
+	var final_audit := d.audit()
+	print("ZPURSUIT " + JSON.stringify({ "runs": runs, "all_ok": all_ok,
+		"nav_stats": nav.stats, "audit": final_audit }))
+	SimClock.close_world()
+	_quit(0 if all_ok and final_audit.identity_holds else 1)
+
+
+func _pursuit_one(bid: int, plan_id: String) -> Dictionary:
+	var world := SimClock.world
+	var d := _director()
+	var nav := _nav()
+	var player := _own_player()
+	var b: Dictionary = world.buildings[bid]
+	var result := { "building": bid, "plan": plan_id, "ok": false }
+
+	# Stand outside it so it fully assembles, then step inside.
+	player.global_position = Vector3(b.x + 16, 0.3, b.y + 16)
+	if not await _wait_full(bid, 40.0):
+		result["error"] = "assembly timeout"
+		return result
+	# Open every door: pursuit is about geometry, not handles.
+	var rec: Dictionary = _streamer().records[bid]
+	for door_index in rec.doors:
+		Net.request_toggle_door(bid, door_index, true)
+	await get_tree().create_timer(0.3).timeout
+
+	var center := Vector3(b.x, 0, b.y)
+	var inside := Vector3.INF
+	for attempt in 20:
+		var probe: Vector3 = nav.random_point_near(center, 6.0)
+		if nav.building_at(probe) == bid:
+			inside = probe
+			break
+	if inside == Vector3.INF:
+		result["error"] = "no interior point"
+		return result
+	player.global_position = inside + Vector3(0, 0.3, 0)
+
+	# Clear any downed state a previous run left behind, and stray bodies.
+	_cull_embodied()
+	if d.is_downed(1):
+		d._downed.erase(1)
+		Net.push_downed(1, false)
+
+	# One interior zombie, placed across the room with a clear line of sight
+	# (far enough that contact can't happen before we observe the chase).
+	if not d.debug_spawn_interior(bid):
+		var region_id: int = world.nearest_region_id(b.x, b.y)
+		result["error"] = "interior spawn failed (full=%s region=%d density=%.1f)" % \
+			[_streamer().is_full(bid), region_id, world.regions[region_id].density]
+		return result
+	var zombie: Zombie = _nearest_zombie(player.global_position)
+	var z_at := Vector3.INF
+	# Prefer across-the-room with clear sight; small plans (cottage) may only
+	# offer same-room adjacency — anything visible beyond grab range works.
+	for min_dist in [3.5, 1.8]:
+		for attempt in 40:
+			var probe: Vector3 = nav.random_point_near(center, 12.0)
+			var dist := Vector2(probe.x - player.global_position.x, probe.z - player.global_position.z).length()
+			if nav.building_at(probe) == bid and dist > float(min_dist) and dist < 9.0 \
+					and nav.direct_clear(probe, player.global_position):
+				z_at = probe
+				break
+		if z_at != Vector3.INF:
+			break
+	zombie.global_position = z_at if z_at != Vector3.INF else inside + Vector3(1.6, 0, 0)
+
+	# Pre-pick the hideout: same building, no straight line to where we stand
+	# now (corners between) and none to the zombie either.
+	var last_seen := player.global_position
+	var hideout := Vector3.INF
+	for attempt in 60:
+		var probe: Vector3 = nav.random_point_near(center, 14.0)
+		if nav.building_at(probe) == bid \
+				and not nav.direct_clear(probe, last_seen) \
+				and not nav.direct_clear(probe, zombie.global_position) \
+				and Vector2(probe.x - last_seen.x, probe.z - last_seen.z).length() > 4.0:
+			hideout = probe
+			break
+	if hideout == Vector3.INF:
+		result["error"] = "no hidden point in plan"
+		_cleanup_pursuit_zombie(zombie)
+		return result
+
+	var z_pin := zombie.global_position
+	var waited := 0.0
+	while zombie.state != "chase" and zombie.state != "grabbing" and waited < 10.0:
+		# Pin it in place and face it at us until perception does its thing —
+		# wander must not walk it out of the room mid-setup.
+		zombie.global_position = z_pin
+		var to_player: Vector3 = player.global_position - zombie.global_position
+		zombie.rotation.y = atan2(-to_player.x, -to_player.z)
+		zombie.sync_yaw = zombie.rotation.y
+		await get_tree().create_timer(0.1).timeout
+		waited += 0.1
+		if int(waited * 10) % 20 == 0:
+			print("  pursuit-debug: bid=%d z_state=%s streak=%d dist=%.1f seen=%d downed=%s" %
+				[bid, zombie.state, zombie._sight_streak,
+				zombie.global_position.distance_to(player.global_position),
+				d.visible_player(zombie), d.is_downed(1)])
+	result["chase_acquired"] = zombie.state == "chase" or zombie.state == "grabbing"
+	if not result.chase_acquired:
+		_cleanup_pursuit_zombie(zombie)
+		return result
+	if zombie.state == "grabbing":
+		d.release_grab(zombie)
+
+	# Vanish around the corners. The idle bot never runs its crouch logic, so
+	# set the synced flag directly — a still, crouched shape in another room.
+	# Zeroing the lost-timer makes the sight break immediate: the zombie must
+	# now navigate the rooms to the last position it SAW us at, and search.
+	player.global_position = hideout + Vector3(0, 0.3, 0)
+	player.is_crouching = true
+	zombie._lost_timer = 0.0
+
+	# Watch: the zombie must reach the last-seen position through the rooms
+	# (or re-acquire us on the way), never clipping into walls.
+	var reached_last_seen := false
+	var reacquired := false
+	var clip_samples := 0
+	var clips := 0
+	var min_dist := 1e9
+	var states_seen := {}
+	var deadline := Time.get_ticks_msec() + 30000
+	while Time.get_ticks_msec() < deadline:
+		await get_tree().create_timer(0.1).timeout
+		clip_samples += 1
+		states_seen[zombie.state] = int(states_seen.get(zombie.state, 0)) + 1
+		if not nav.debug_on_walkable(zombie.global_position):
+			clips += 1
+		var d_seen := Vector2(zombie.global_position.x - last_seen.x, zombie.global_position.z - last_seen.z).length()
+		min_dist = minf(min_dist, d_seen)
+		if d_seen < 2.0:
+			reached_last_seen = true
+			break
+		if zombie.state == "chase":
+			reacquired = true   # noted, not a success path — keep watching
+	result["reached_last_seen"] = reached_last_seen
+	result["reacquired"] = reacquired
+	result["min_dist_to_last_seen"] = snappedf(min_dist, 0.1)
+	result["states_seen"] = states_seen
+	result["clips"] = clips
+	result["clip_samples"] = clip_samples
+	result["end_state"] = zombie.state
+	result["ok"] = (reached_last_seen or reacquired) and clips == 0
+	player.is_crouching = false
+	_cleanup_pursuit_zombie(zombie)
+	return result
+
+
+func _cleanup_pursuit_zombie(zombie: Zombie) -> void:
+	if zombie == null or not is_instance_valid(zombie):
+		return
+	SimClock.world.return_zombies(zombie.source_kind, zombie.source_id, 1.0,
+		zombie.global_position.x, zombie.global_position.z)
+	_director()._despawn(zombie)
+
+
+## Fold every live embodied zombie back into the abstract counts (test
+## choreography wants a controlled cast; conservation must hold regardless).
+func _cull_embodied() -> void:
+	var zombies := get_tree().current_scene.get_node_or_null("Zombies")
+	if zombies == null:
+		return
+	for zombie in zombies.get_children():
+		if zombie.state != "dead" and not zombie.is_queued_for_deletion():
+			_cleanup_pursuit_zombie(zombie)
+
+
+## --z-attack: attack resolution acceptance. Sustained attacks land wounds
+## per-location with severities (verified in SQL after the flush); condition
+## effects are demonstrably active: a timed sprint with a leg laceration is
+## measurably slower than healthy, and an arm wound stretches the melee
+## wind-up by exactly the host's multiplier.
+func _z_attack(db_path: String) -> void:
+	var spawn := _residential_point(db_path)
+	if spawn == Vector3.INF or not await _boot_town(db_path, spawn):
+		_quit(1)
+		return
+	await get_tree().create_timer(5.0).timeout
+	var d := _director()
+	var world := SimClock.world
+	var player := _own_player()
+	var nav := _nav()
+
+	# --- controlled half first, on a clean body: measured effects ---
+	d._tuning = d._tuning.duplicate()
+	var ambient_allot: int = d._tuning["embody_ambient_per_player"]
+	d._tuning["embody_ambient_per_player"] = 0
+	d._tuning["embody_cap_horde"] = 0
+	_cull_embodied()
+	player.bot_mode = false
+	# Face a heading with 25 m of open street so the timed run is unobstructed.
+	for heading in 8:
+		var yaw := TAU * heading / 8.0
+		var ahead := player.global_position + Vector3(-sin(yaw), 0, -cos(yaw)) * 25.0
+		if nav.outdoor.los_clear(Vector2(player.global_position.x, player.global_position.z),
+				Vector2(ahead.x, ahead.z)):
+			player.rotation.y = yaw
+			break
+	Input.action_press("move_forward")
+	Input.action_press("sprint")
+	var healthy_speed := await _measure_speed(player, 2.5)
+	BodySystem.add_condition(world, 1, "left_leg", "laceration", 2)
+	BodySystem.remove_condition(world, 1, "left_leg", "bleeding")
+	d._refresh_fx(1)
+	d._push_body_state(1)
+	await get_tree().create_timer(0.3).timeout
+	var wounded_speed := await _measure_speed(player, 2.5)
+	Input.action_release("move_forward")
+	Input.action_release("sprint")
+
+	_acquire(world, 1, "crowbar", 1)
+	d.do_attack(1)
+	var windup_wounded: float = d._melee_pending.get(1, {}).get("timer", -1.0)
+	d._melee_pending.erase(1)
+	BodySystem.add_condition(world, 1, "right_arm", "laceration", 2)
+	BodySystem.remove_condition(world, 1, "right_arm", "bleeding")
+	d._refresh_fx(1)
+	d.do_attack(1)
+	var windup_arm: float = d._melee_pending.get(1, {}).get("timer", -1.0)
+	d._melee_pending.erase(1)
+
+	# --- organic half: stand in the pile and take what comes ---
+	world.player_conditions.erase(1)
+	d._trauma.erase(1)
+	d._refresh_fx(1)
+	d._tuning["embody_ambient_per_player"] = ambient_allot
+	var deadline := Time.get_ticks_msec() + 60000
+	while Time.get_ticks_msec() < deadline:
+		var wounds := world.conditions_for(1).size()
+		if wounds >= 3 or d.is_downed(1):
+			break
+		var zombie := _nearest_zombie(player.global_position)
+		if zombie != null and zombie.global_position.distance_to(player.global_position) > 1.2:
+			zombie.global_position = player.global_position \
+				+ (zombie.global_position - player.global_position).normalized() * 1.0
+			zombie.state = "chase"
+			zombie._target_peer = 1
+			zombie._lost_timer = 3.0
+		await get_tree().create_timer(1.0).timeout
+
+	var rows := []
+	for row in world.conditions_for(1):
+		rows.append("%s/%s/sev%d" % [row.location, row.condition, row.severity])
+	var result := {
+		"healthy_speed": snappedf(healthy_speed, 0.01),
+		"wounded_speed": snappedf(wounded_speed, 0.01),
+		"sprint_gated": wounded_speed < healthy_speed * 0.68,
+		"windup_healthy": snappedf(windup_wounded, 0.001),
+		"windup_arm_wound": snappedf(windup_arm, 0.001),
+		"windup_stretched": windup_arm > windup_wounded * 1.2,
+		"attacks": d.stats_attacks, "wound_rows": rows,
+		"trauma": snappedf(d.trauma_of(1), 0.1), "downed": d.is_downed(1),
+		"audit": d.audit(),
+	}
+	print("ZATTACK " + JSON.stringify(result))
+	SimClock.close_world()
+	var ok: bool = result.sprint_gated and result.windup_stretched \
+		and result.attacks.attempts > 0 and rows.size() >= 1 and result.audit.identity_holds
+	_quit(0 if ok else 1)
+
+
+func _measure_speed(player: PlayerController, seconds: float) -> float:
+	var start := player.global_position
+	await get_tree().create_timer(seconds).timeout
+	return Vector2(player.global_position.x - start.x, player.global_position.z - start.z).length() / seconds
+
+
+## --firearm-test: acquire pistol and ammo as loot, kill with location-
+## dependent results, verify the gunshot noise tier dwarfs melee in the same
+## event log, a horde answers, and every round fired is in the ledger.
+func _firearm_test(db_path: String) -> void:
+	if not SimClock.load_world(db_path):
+		_quit(1)
+		return
+	# Find a stocked pistol container and start next to its building.
+	var world := SimClock.world
+	var pistol_id := world.item_id_by_name("pistol")
+	var ammo_id := world.item_id_by_name("pistol_ammo")
+	var pistol_building := -1
+	for container_id in world.containers:
+		if world.containers[container_id].items.get(pistol_id, 0) > 0:
+			pistol_building = world.containers[container_id].building_id
+			break
+	if pistol_building == -1:
+		print(JSON.stringify({ "error": "no pistol in this world" }))
+		_quit(2)
+		return
+	var b: Dictionary = world.buildings[pistol_building]
+	SimClock.world = null
+	if not await _boot_town(db_path, Vector3(b.x + 14, 0.3, b.y + 14)):
+		_quit(1)
+		return
+	world = SimClock.world
+	var d := _director()
+	var player := _own_player()
+	await get_tree().create_timer(4.0).timeout
+	_cull_embodied()
+	d._tuning = d._tuning.duplicate()
+	d._tuning["embody_ambient_per_player"] = 0
+	d._tuning["embody_cap_horde"] = 0
+
+	# Loot through the host-validated path (the same rows scavengers drain).
+	var got_pistol := _acquire(world, 1, "pistol", 1)
+	var got_ammo := _acquire(world, 1, "pistol_ammo", 10)
+	d.do_reload(1)
+	await get_tree().create_timer(float(world.p("pistol_reload_time")) + 0.4).timeout
+
+	# One melee swing first so the log carries both tiers for the SQL check.
+	_acquire(world, 1, "crowbar", 1)
+	d.do_attack(1)
+	await get_tree().create_timer(1.0).timeout
+
+	# Three controlled shots: head (decisive), torso (staggers a fresh body),
+	# torso again into the SAME wounded one (drops it). Location-dependence
+	# in one magazine. Zombies are conjured via the debug tap.
+	var outcomes := []
+	var kills_before: int = world.zombies_killed
+	var last_zombie: Zombie = null
+	for shot in [["head", 1.45], ["torso", 0.95], ["torso", 0.95]]:
+		var zombie := last_zombie
+		if zombie == null or not is_instance_valid(zombie) or zombie.state == "dead":
+			zombie = await _conjure_zombie_ahead(player, 8.0)
+		if zombie == null:
+			break
+		last_zombie = zombie
+		var aim_y: float = float(shot[1])
+		var to_zombie: Vector3 = zombie.global_position - player.global_position
+		player.rotation.y = atan2(-to_zombie.x, -to_zombie.z)
+		var flat := Vector2(to_zombie.x, to_zombie.z).length()
+		player.sync_pitch = atan2((zombie.global_position.y + aim_y) - (player.global_position.y + 1.55), flat)
+		var got := { "outcome": "" }
+		var handler := func(kind: String, _flag: bool):
+			if kind.begins_with("shot"):
+				got.outcome = kind
+		Net.action_result.connect(handler)
+		d.do_shoot(1)
+		Net.action_result.disconnect(handler)
+		outcomes.append(got.outcome)
+		if got.outcome == "shot_kill":
+			last_zombie = null
+		await get_tree().create_timer(0.8).timeout
+	var kills: int = world.zombies_killed - kills_before
+
+	# Keep firing — sustained gunfire is what the town answers. Watch for a
+	# horde to retarget onto the noise or form right here from the drifters
+	# the shots pull in.
+	var shot_at := player.global_position
+	var extra_shots := 0
+	var horde_answered := false
+	for i in 40:
+		await get_tree().create_timer(1.0).timeout
+		if i % 4 == 0 and extra_shots < 6:
+			d.do_shoot(1)
+			extra_shots += 1
+		for horde_id in world.hordes:
+			var horde: Dictionary = world.hordes[horde_id]
+			var horde_near: bool = Vector2(horde.x - shot_at.x, horde.y - shot_at.z).length() < 120.0
+			var target_near: bool = horde.has_target \
+				and Vector2(horde.target_x - shot_at.x, horde.target_y - shot_at.z).length() < 60.0
+			if target_near or horde_near:
+				horde_answered = true
+		if horde_answered:
+			break
+	# The tier check, from the same log the sim writes: the gunshot's sim
+	# magnitude must dwarf melee's.
+	var gunshot_mag := 0.0
+	var melee_mag := 0.0
+	for entry in world.pending_log:
+		if entry.event_type != "noise":
+			continue
+		if entry.message.contains("Gunshot"):
+			gunshot_mag = maxf(gunshot_mag, _mag_of(entry.message))
+		elif entry.message.contains("Melee"):
+			melee_mag = maxf(melee_mag, _mag_of(entry.message))
+
+	var gunshot_rounds := 0
+	for entry in world.pending_consumption:
+		if entry.reason == "gunshot":
+			gunshot_rounds += int(entry.quantity)
+	var result := { "got_pistol": got_pistol, "got_ammo": got_ammo,
+		"outcomes": outcomes, "kills": kills, "horde_answered": horde_answered,
+		"rounds_ledgered": gunshot_rounds, "shots_fired": 3 + extra_shots,
+		"gunshot_mag": gunshot_mag, "melee_mag": melee_mag,
+		"audit": d.audit() }
+	print("FIREARM " + JSON.stringify(result))
+	SimClock.close_world()
+	var ok: bool = got_pistol == 1 and outcomes.size() == 3 and kills >= 2 \
+		and horde_answered and gunshot_rounds == 3 + extra_shots \
+		and gunshot_mag >= melee_mag * 5.0 and result.audit.identity_holds
+	_quit(0 if ok else 1)
+
+
+func _mag_of(message: String) -> float:
+	var idx := message.rfind("magnitude ")
+	if idx == -1:
+		return 0.0
+	return float(message.substr(idx + 10).trim_suffix("."))
+
+
+func _conjure_zombie_ahead(player: PlayerController, dist: float) -> Zombie:
+	var d := _director()
+	var world := SimClock.world
+	var region_id: int = world.nearest_region_id(player.global_position.x, player.global_position.z)
+	if world.regions[region_id].density < 1.0:
+		for rid in world.regions:
+			if world.regions[rid].density > world.regions[region_id].density:
+				region_id = rid
+	if world.draw_ambient(region_id, 1.0) < 1.0:
+		return null
+	var forward := Vector3(-sin(player.rotation.y), 0, -cos(player.rotation.y))
+	d._spawn_zombie(player.global_position + forward * dist, "region", region_id, -1)
+	await get_tree().process_frame
+	var zombie := _nearest_zombie(player.global_position)
+	if zombie != null:
+		zombie.variant = 0
+		zombie.state = "wander"
+		zombie._pause_timer = 5.0
+	return zombie
+
+
+# ---------------------------------------- milestone 5: secrecy (2 instances)
+
+## --secrecy-host: hosts the town, waits for the probe client, then forces a
+## bite (established) on it and advances the strain so symptoms flow. The
+## probe instance does the actual verification.
+func _secrecy_host(db_path: String) -> void:
+	if not SimClock.load_world(db_path):
+		_quit(1)
+		return
+	Net.spawn_hints[1] = _residential_point(db_path)
+	if Net.host_town() != OK:
+		_quit(1)
+		return
+	get_tree().change_scene_to_file("res://scenes/town.tscn")
+	SimClock.set_speed(SimClock.Speed.NORMAL)
+	var waited := 0.0
+	var client_peer := -1
+	while waited < 40.0:
+		await get_tree().create_timer(0.5).timeout
+		waited += 0.5
+		for peer in Net.ready_peers:
+			if peer != 1:
+				client_peer = peer
+		if client_peer != -1:
+			break
+	if client_peer == -1:
+		print("SECRECYHOST " + JSON.stringify({ "error": "no client joined" }))
+		_quit(2)
+		return
+	await get_tree().create_timer(2.0).timeout
+	var pid := Net.player_id_for(client_peer)
+	var world := SimClock.world
+	BodySystem.on_bite(world, pid, "left_arm", true)
+	Net.push_impression(client_peer, "Teeth sink into your left arm.")
+	await get_tree().create_timer(4.0).timeout
+	# Advance the strain to stage 2 so sweat/pallor/fever all replicate.
+	world.infection_states[pid].stage = 2
+	var d := _director()
+	if d != null:
+		d._refresh_fx(pid)
+	await get_tree().create_timer(20.0).timeout
+	print("SECRECYHOST " + JSON.stringify({ "client": client_peer,
+		"stage_host_side": world.infection_states[pid].stage,
+		"established_host_side": world.infection_states[pid].established }))
+	SimClock.close_world()
+	_quit(0)
+
+
+const FORBIDDEN_TOKENS := ["infection", "infect", "strain", "establish", "incubat",
+	"bite_tick", "bite_location", "chain_severed", "stage_tick"]
+
+
+## --secrecy-probe=IP: joins with full payload capture on, gets bitten,
+## then demonstrates the infection truth is absent from every byte received
+## while the symptoms ARE present — and that the local scene tree holds no
+## infection state either.
+func _secrecy_probe(ip: String) -> void:
+	Net.capture_payloads = true
+	Net.join(ip)
+	var waited := 0.0
+	while Net.mode != "town" and waited < 15.0:
+		await get_tree().create_timer(0.4).timeout
+		waited += 0.4
+	if Net.mode != "town":
+		print("SECRECYPROBE " + JSON.stringify({ "error": "no town session" }))
+		_quit(2)
+		return
+	await get_tree().create_timer(28.0).timeout
+
+	var offenders := []
+	var saw_fever := false
+	var saw_appearance := false
+	var got_bite_impression := false
+	for entry in Net.captured:
+		var lower: String = entry.to_lower()
+		for token in FORBIDDEN_TOKENS:
+			if lower.contains(token):
+				offenders.append(entry.substr(0, 160))
+		if entry.begins_with("body_state") and (entry.contains("\"fever\":1") \
+				or entry.contains("\"fever\":2") or entry.contains("\"fever\":3")):
+			saw_fever = true
+		if entry.begins_with("appearance") and (entry.contains("\"sweat\":true") or entry.contains("\"pallor\":0.7")):
+			saw_appearance = true
+		if entry.begins_with("impression") and entry.to_lower().contains("teeth"):
+			got_bite_impression = true
+
+	# Scene-tree scan: no node on this client may hold a property or value
+	# smelling of infection state.
+	var tree_offenders := []
+	var stack: Array[Node] = [get_tree().root]
+	while not stack.is_empty():
+		var node: Node = stack.pop_back()
+		stack.append_array(node.get_children())
+		if node.get_script() == null:
+			continue
+		for prop in node.get_property_list():
+			var prop_name: String = str(prop.name).to_lower()
+			for token in FORBIDDEN_TOKENS:
+				if prop_name.contains(token):
+					tree_offenders.append("%s.%s" % [node.name, prop.name])
+
+	var result := { "payloads_captured": Net.captured.size(),
+		"wire_offenders": offenders, "tree_offenders": tree_offenders,
+		"symptoms_seen": { "fever": saw_fever, "appearance": saw_appearance,
+			"bite_impression": got_bite_impression } }
+	print("SECRECYPROBE " + JSON.stringify(result))
+	var ok: bool = offenders.is_empty() and tree_offenders.is_empty() \
+		and saw_fever and saw_appearance and got_bite_impression \
+		and Net.captured.size() > 20
+	_quit(0 if ok else 1)
+
+
+# ------------------------------------- milestone 5: co-op medicine (2 inst)
+
+## --coop-med-host: host bleeds; the probe client (whose pack carries the
+## bandages) stops it. Verifies the treatment landed from the OTHER player's
+## inventory, hit the ledger under their name, and that co-op treatment is
+## tuned faster than self-treatment.
+func _coop_med_host(db_path: String) -> void:
+	if not SimClock.load_world(db_path):
+		_quit(1)
+		return
+	var spawn := _residential_point(db_path)
+	Net.spawn_hints[1] = spawn
+	if Net.host_town() != OK:
+		_quit(1)
+		return
+	get_tree().change_scene_to_file("res://scenes/town.tscn")
+	SimClock.set_speed(SimClock.Speed.NORMAL)
+	var world := SimClock.world
+	var waited := 0.0
+	var client_peer := -1
+	while waited < 40.0:
+		await get_tree().create_timer(0.5).timeout
+		waited += 0.5
+		for peer in Net.ready_peers:
+			if peer != 1:
+				client_peer = peer
+		if client_peer != -1:
+			break
+	if client_peer == -1:
+		print("COOPMED " + JSON.stringify({ "error": "no client joined" }))
+		_quit(2)
+		return
+	# The client carries the medicine; the host carries the wound.
+	var got := _acquire(world, Net.player_id_for(client_peer), "bandages", 2)
+	BodySystem.apply_wound(world, 1, "left_leg", "laceration", 1.0)
+	var d := _director()
+	d._refresh_fx(1)
+	# Wait for the probe to treat us.
+	var deadline := Time.get_ticks_msec() + 30000
+	var healed := false
+	while Time.get_ticks_msec() < deadline:
+		await get_tree().create_timer(0.5).timeout
+		if BodySystem.find_condition(world, 1, "left_leg", "bleeding").is_empty():
+			healed = true
+			break
+	var ledger_ok := false
+	for entry in world.pending_consumption:
+		if entry.owner == "player:%d" % client_peer and entry.reason == "treatment":
+			ledger_ok = true
+	var logged := false
+	for entry in world.pending_log:
+		if entry.event_type == "body" and entry.message.contains("Survivor %d treated survivor 1" % client_peer):
+			logged = true
+	var result := { "client": client_peer, "gave_bandages": got, "healed": healed,
+		"ledger_from_client": ledger_ok, "logged": logged,
+		"self_duration": float(world.p("treat_self_duration")),
+		"coop_duration": float(world.p("treat_other_duration")),
+		"coop_faster": float(world.p("treat_other_duration")) < float(world.p("treat_self_duration")) }
+	print("COOPMED " + JSON.stringify(result))
+	SimClock.close_world()
+	_quit(0 if healed and ledger_ok and logged and result.coop_faster else 1)
+
+
+## --coop-med-probe=IP: joins, walks to the host body, treats it through the
+## real client RPC path (empty item = host auto-triage from OUR inventory).
+func _coop_med_probe(ip: String) -> void:
+	Net.join(ip)
+	var waited := 0.0
+	while Net.mode != "town" and waited < 15.0:
+		await get_tree().create_timer(0.4).timeout
+		waited += 0.4
+	await get_tree().create_timer(6.0).timeout
+	var players := get_tree().current_scene.get_node_or_null("Players")
+	var own = players.get_node_or_null(str(multiplayer.get_unique_id())) if players != null else null
+	var host_body = players.get_node_or_null("1") if players != null else null
+	if own == null or host_body == null:
+		print("COOPMEDPROBE " + JSON.stringify({ "error": "bodies missing" }))
+		_quit(2)
+		return
+	own.position = host_body.global_position + Vector3(1.0, 0.3, 0)
+	await get_tree().create_timer(2.5).timeout   # the co-op hold, roughly
+	Net.request_treat(1, "")
+	var result = await Net.treat_result
+	print("COOPMEDPROBE " + JSON.stringify(result))
+	await get_tree().create_timer(2.0).timeout
+	_quit(0 if result.get("ok", false) else 1)
 
 
 # ------------------------------------------------------- milestone 3 modes

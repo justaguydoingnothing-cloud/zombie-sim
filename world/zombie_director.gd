@@ -16,6 +16,7 @@ var bus: NoiseBus
 var players_node: Node3D
 var zombies_node: Node3D
 var streamer: StreamingManager
+var nav: NavService   # host navigation; null in scenes without it (M2 house)
 
 var stats_perception := 0        # perception checks this frame window
 var stats_ai_updates := 0        # AI ticks this frame window
@@ -29,10 +30,22 @@ var _rng := RandomNumberGenerator.new()
 var _next_zombie_id := 1
 var _tick_timer := 0.0
 var _frame_counter := 0
-var _grabs := {}                 # peer -> { zombies: [Zombie], presses: int, window: float }
+var _grabs := {}                 # peer -> { zombies: [Zombie], presses: int }
 var _downed := {}                # peer -> { timer: float }
 var _corpses := {}               # zombie_id -> countdown
 var _melee_pending := {}         # peer -> { timer: float, dir: Vector3 }
+
+# The body layer's real-time half (M5). Trauma is session shock, not a
+# persisted wound: it accumulates from resolved attacks and open bleeding,
+# decays with rest and safety, and drops the player at the threshold. The
+# persisted conditions live in SimWorld/BodySystem; this dict is the clock
+# that ticks between saves.
+var _trauma := {}                # peer -> float
+var _painkiller := {}            # peer -> seconds remaining
+var _fx_cache := {}              # peer -> cached BodySystem.effects
+var _fx_timer := 0.0
+var stats_attacks := { "attempts": 0, "miss": 0, "shove_off": 0, "scratch": 0,
+	"laceration": 0, "grab": 0, "bite": 0 }
 
 
 func setup(p_bus: NoiseBus, p_players: Node3D, p_zombies: Node3D, p_streamer: StreamingManager) -> void:
@@ -124,6 +137,8 @@ func _process(delta: float) -> void:
 	_tick_downed(delta)
 	_tick_melee(delta)
 	_tick_corpses(delta)
+	_tick_body(delta)
+	_tick_firearms(delta)
 
 	_tick_timer -= delta
 	if _tick_timer <= 0.0:
@@ -358,22 +373,25 @@ func do_shove(peer: int) -> void:
 	Net.push_action_result(peer, "shove", hit_any)
 
 
-## Melee: host runs the wind-up; the hit lands when it expires.
+## Melee: host runs the wind-up; the hit lands when it expires. Arm wounds
+## lengthen the wind-up (condition effects are host truth, M5).
 func do_attack(peer: int) -> void:
 	if _melee_pending.has(peer) or _downed.has(peer) or _grabs.has(peer):
 		return
-	if SimClock.world == null or SimClock.world.player_inventory(Net.player_id_for(peer)).is_empty():
-		pass
-	# Weapon check: must carry the crowbar.
-	var inv: Dictionary = SimClock.world.player_inventory(Net.player_id_for(peer))
-	var has_crowbar := false
+	if SimClock.world == null:
+		return
+	var pid := Net.player_id_for(peer)
+	var inv: Dictionary = SimClock.world.player_inventory(pid)
+	var has_melee := false
 	for item_id in inv:
-		if SimClock.world.items[item_id].name == "crowbar":
-			has_crowbar = true
-	if not has_crowbar:
+		var item_name: String = SimClock.world.items[item_id].name
+		if item_name == "crowbar" or item_name == "machete":
+			has_melee = true
+	if not has_melee:
 		Net.push_action_result(peer, "attack_no_weapon", false)
 		return
-	_melee_pending[peer] = { "timer": float(p("melee_windup")) }
+	var windup: float = float(p("melee_windup")) * float(_effects(pid).windup_mult)
+	_melee_pending[peer] = { "timer": windup }
 	Net.push_action_result(peer, "attack_windup", true)
 
 
@@ -426,21 +444,256 @@ func _tick_corpses(delta: float) -> void:
 				corpse.queue_free()
 
 
+# ------------------------------------------------- attack resolution (M5)
+# Each zombie in contact range makes discrete attempts on its own cooldown.
+# One hidden host-side roll per attempt — the resolution style is house law:
+# d20-ish, never surfaced anywhere. Outcomes flow into the condition stack;
+# trauma is the accumulating shock that downs a player, replacing the old
+# three-grabs rule (a pile still gets there fast through sheer volume).
+
+var _last_pos := {}              # peer -> Vector3 (host-observed motion)
+var _speed := {}                 # peer -> m/s
+var _collapsed := {}             # peer -> true once terminal collapse fired
+
+
+func _effects(pid: int) -> Dictionary:
+	if not _fx_cache.has(pid):
+		_fx_cache[pid] = BodySystem.effects(SimClock.world, pid)
+	return _fx_cache[pid]
+
+
+func _refresh_fx(pid: int) -> void:
+	_fx_cache[pid] = BodySystem.effects(SimClock.world, pid)
+
+
+func resolve_attack(zombie: Zombie, peer: int) -> void:
+	var body := players_node.get_node_or_null(str(peer))
+	if body == null or SimClock.world == null:
+		return
+	var world := SimClock.world
+	var pid := Net.player_id_for(peer)
+	var grabbed: bool = _grabs.has(peer)
+	var downed: bool = _downed.has(peer)
+	stats_attacks.attempts += 1
+
+	var mods := 0
+	var speed: float = _speed.get(peer, 0.0)
+	if body.get("is_sprinting") == true or speed > 4.5:
+		mods += int(p("atk_mod_sprinting"))
+	elif speed > 0.8:
+		mods += int(p("atk_mod_moving"))
+	else:
+		mods += int(p("atk_mod_still"))
+	if _melee_pending.has(peer):
+		mods += int(p("atk_mod_mid_swing"))
+	var pack := 0
+	for other in zombies_node.get_children():
+		if other != zombie and other.state != "dead" and not other.is_queued_for_deletion() \
+				and other.global_position.distance_to(body.global_position) < 2.0:
+			pack += 1
+	mods += mini(pack * int(p("atk_mod_per_extra_zombie")), int(p("atk_mod_extra_zombie_cap")))
+	if grabbed:
+		mods += int(p("atk_mod_grabbed"))
+	if downed:
+		mods += int(p("atk_mod_downed"))
+	mods += int(_effects(pid).fever)   # fever raises every hidden-roll difficulty
+
+	var margin := _rng.randi_range(1, 20) + mods - 11
+	var crawler: bool = Zombie.VARIANTS[zombie.variant % Zombie.VARIANTS.size()].crawler
+	bus.emit_micro(zombie.global_position, 9.0, "zombie_snarl", zombie.zombie_id)
+
+	if margin < 0:
+		stats_attacks.miss += 1
+		return
+	if margin <= 2:
+		# Shove-off: a stumble, no wound. Sprinting through it can turn an
+		# ankle; the shock still registers.
+		stats_attacks.shove_off += 1
+		add_trauma(peer, float(p("trauma_shove_off")))
+		if body.get("is_sprinting") == true and _rng.randf() < float(p("atk_stumble_sprain_chance")):
+			var leg := "left_leg" if _rng.randf() < 0.5 else "right_leg"
+			BodySystem.add_condition(world, pid, leg, "sprain", 1)
+			Net.push_impression(peer, "Your ankle twists under you.")
+		_refresh_fx(pid)
+		Net.push_stumble(peer, (body.global_position - zombie.global_position).normalized())
+		return
+	if margin <= 5:
+		stats_attacks.scratch += 1
+		var location := _roll_location(downed, crawler)
+		BodySystem.apply_wound(world, pid, location, "scratch", _rng.randf())
+		add_trauma(peer, float(p("trauma_scratch")))
+		_refresh_fx(pid)
+		Net.push_impression(peer, "Claws rake your %s." % BodySystem.location_label(location))
+		return
+	if margin <= 8 or (not grabbed and not downed and not _can_grab(zombie, peer)):
+		stats_attacks.laceration += 1
+		var location := _roll_location(downed, crawler)
+		BodySystem.apply_wound(world, pid, location, "laceration", _rng.randf())
+		add_trauma(peer, float(p("trauma_laceration")))
+		_refresh_fx(pid)
+		Net.push_impression(peer, "It tears your %s open." % BodySystem.location_label(location))
+		return
+	# Margin 9+: a decisive attack. On the free it latches a grab; on the
+	# grabbed or downed it is the only doorway to a bite — rare even then.
+	if not grabbed and not downed:
+		stats_attacks.grab += 1
+		if try_grab(zombie, peer):
+			zombie.state = "grabbing"
+			zombie.anim_name = "Idle_Attack"
+		return
+	if _rng.randf() < float(p("atk_bite_chance")):
+		stats_attacks.bite += 1
+		var location := _roll_location(downed, crawler)
+		# The establishment roll happens HERE, host-side, and its outcome is
+		# written only into host-only truth. Nothing that leaves this machine
+		# ever encodes it — the victim knows teeth, not consequence.
+		BodySystem.on_bite(world, pid, location,
+			_rng.randf() < float(p("strain_establish_chance")))
+		add_trauma(peer, float(p("trauma_bite")))
+		_refresh_fx(pid)
+		Net.push_impression(peer, "Teeth sink into your %s." % BodySystem.location_label(location))
+	else:
+		stats_attacks.laceration += 1
+		var location := _roll_location(downed, crawler)
+		BodySystem.apply_wound(world, pid, location, "laceration", _rng.randf())
+		add_trauma(peer, float(p("trauma_laceration")))
+		_refresh_fx(pid)
+		Net.push_impression(peer, "It tears your %s open." % BodySystem.location_label(location))
+
+
+func _can_grab(zombie: Zombie, peer: int) -> bool:
+	if _downed.has(peer):
+		return false
+	if not _grabs.has(peer):
+		return true
+	return _grabs[peer].zombies.size() < 4 and not _grabs[peer].zombies.has(zombie)
+
+
+func _roll_location(downed: bool, crawler: bool) -> String:
+	var r := _rng.randf()
+	var side := "left_" if _rng.randf() < 0.5 else "right_"
+	if crawler:
+		if r < 0.6: return side + "leg"
+		if r < 0.8: return side + "arm"
+		if r < 0.95: return "torso"
+		return "head"
+	if downed:
+		if r < 0.25: return side + "arm"
+		if r < 0.55: return "torso"
+		if r < 0.85: return side + "leg"
+		return "head"
+	if r < 0.35: return side + "arm"
+	if r < 0.65: return "torso"
+	if r < 0.9: return side + "leg"
+	return "head"
+
+
+func add_trauma(peer: int, amount: float) -> void:
+	var factor: float = float(p("painkiller_factor")) if _painkiller.get(peer, 0.0) > 0.0 else 1.0
+	var threshold := float(p("trauma_downed_threshold"))
+	_trauma[peer] = clampf(_trauma.get(peer, 0.0) + amount * factor, 0.0, threshold)
+	if _trauma[peer] >= threshold and not _downed.has(peer):
+		_go_down(peer)
+
+
+func trauma_of(peer: int) -> float:
+	return _trauma.get(peer, 0.0)
+
+
+## Real-time body clock: host-observed motion, bleeding drain, trauma decay
+## with rest and safety, painkiller windows, terminal collapse.
+func _tick_body(delta: float) -> void:
+	for body in players_node.get_children():
+		var peer := int(str(body.name))
+		var last: Vector3 = _last_pos.get(peer, body.global_position)
+		_speed[peer] = (body.global_position - last).length() / maxf(delta, 0.001)
+		_last_pos[peer] = body.global_position
+		if _painkiller.get(peer, 0.0) > 0.0:
+			_painkiller[peer] -= delta
+
+	_fx_timer -= delta
+	if _fx_timer > 0.0:
+		return
+	_fx_timer = 0.5
+	for body in players_node.get_children():
+		var peer := int(str(body.name))
+		var pid := Net.player_id_for(peer)
+		_refresh_fx(pid)
+		var fx: Dictionary = _fx_cache[pid]
+		if not _downed.has(peer):
+			if int(fx.bleeding) > 0:
+				add_trauma(peer, float(p("trauma_bleed_per_sec")) * int(fx.bleeding) * 0.5)
+			else:
+				var safe: bool = _nearest_zombie_dist(body.global_position) > float(p("trauma_safe_radius"))
+				var rate: float = float(p("trauma_decay_safe")) if safe else float(p("trauma_decay_danger"))
+				_trauma[peer] = maxf(0.0, _trauma.get(peer, 0.0) - rate * 0.5)
+		# Terminal collapse: the chain's end. The truth stays host-side even
+		# now — the body just stops.
+		var infection: Dictionary = SimClock.world.infection_states.get(pid, {})
+		if not infection.is_empty() and infection.established and int(infection.stage) >= 4 \
+				and not _collapsed.has(peer):
+			_collapsed[peer] = true
+			Net.push_impression(peer, "The world tilts. Your legs are not yours anymore.")
+			SimClock.world.log_event("infection", "Survivor %d terminal collapse." % pid)
+			if not _downed.has(peer):
+				_go_down(peer)
+			_downed[peer].timer = minf(_downed[peer].timer, 6.0)
+		_push_body_state(peer)
+
+
+func _nearest_zombie_dist(pos: Vector3) -> float:
+	var best := 1e9
+	for zombie in zombies_node.get_children():
+		if zombie.state != "dead" and not zombie.is_queued_for_deletion():
+			best = minf(best, pos.distance_to(zombie.global_position))
+	return best
+
+
+var _last_body_push := {}        # peer -> hash of last sent payloads
+var _last_fever := {}            # peer -> last pushed fever level
+
+const FEVER_IMPRESSIONS := {
+	1: "You feel warm. Probably nothing.",
+	2: "You are feverish. Your shirt sticks to your back.",
+	3: "You are burning up. Sounds reach you as if through water.",
+}
+
+
+## Owner gets symptoms-and-multipliers; everyone gets the visible body.
+## SECRECY: both payloads come from BodySystem's presentation functions,
+## which by contract never encode infection truth. Fever impressions fire on
+## LEVEL CHANGES only (state-change text that repeats rarely), and read the
+## same whichever infection is underneath.
+func _push_body_state(peer: int) -> void:
+	var pid := Net.player_id_for(peer)
+	var fx: Dictionary = _effects(pid).duplicate()
+	fx["trauma"] = snappedf(_trauma.get(peer, 0.0) / float(p("trauma_downed_threshold")), 0.01)
+	fx["painkiller"] = _painkiller.get(peer, 0.0) > 0.0
+	var fever := int(fx.fever)
+	if fever > int(_last_fever.get(peer, 0)) and FEVER_IMPRESSIONS.has(fever):
+		Net.push_impression(peer, FEVER_IMPRESSIONS[fever])
+	_last_fever[peer] = fever
+	var appearance := BodySystem.appearance(SimClock.world, pid)
+	var key := "%d|%d" % [fx.hash(), appearance.hash()]
+	if _last_body_push.get(peer, "") == key:
+		return
+	_last_body_push[peer] = key
+	Net.push_body_state(peer, fx)
+	Net.broadcast_appearance(peer, appearance)
+
+
 # ---------------------------------------------------- grabs, downed, revive
 
 func try_grab(zombie: Zombie, peer: int) -> bool:
 	if _downed.has(peer):
 		return false
 	if not _grabs.has(peer):
-		_grabs[peer] = { "zombies": [], "presses": 0, "window": float(p("struggle_window")) }
+		_grabs[peer] = { "zombies": [], "presses": 0 }
 	var grab: Dictionary = _grabs[peer]
 	if grab.zombies.size() >= 4 or grab.zombies.has(zombie):
 		return false
 	grab.zombies.append(zombie)
 	zombie.grabbed_peer = peer
-	if grab.zombies.size() >= 3:
-		_go_down(peer)
-		return true
 	_push_grab(peer)
 	return true
 
@@ -486,30 +739,32 @@ func on_struggle(peer: int) -> void:
 		_push_grab(peer)
 
 
-func _tick_grabs(delta: float) -> void:
+func _tick_grabs(_delta: float) -> void:
+	# Since M5 there is no struggle window ticking toward downed — trauma is
+	# what downs you, and a held player is taking attack rolls at +grabbed.
 	for peer in _grabs.keys():
 		var grab: Dictionary = _grabs[peer]
 		grab.zombies = grab.zombies.filter(func(z): return is_instance_valid(z) and z.state == "grabbing")
 		if grab.zombies.is_empty():
 			_grabs.erase(peer)
 			Net.push_grab_state(peer, 0, 0)
-			continue
-		grab.window -= delta
-		if grab.window <= 0.0:
-			_go_down(peer)
 
 
 func _go_down(peer: int) -> void:
 	if _downed.has(peer):
 		return
+	# Downed first, so the parting shots below resolve with the downed
+	# modifier — the moment of going under is when the pile can bite.
+	_downed[peer] = { "timer": float(p("downed_timeout")) }
 	if _grabs.has(peer):
 		for zombie in _grabs[peer].zombies:
 			if is_instance_valid(zombie):
 				zombie.grabbed_peer = -1
-				zombie.state = "wander"   # placeholder mercy: no injuries yet (M5)
+				resolve_attack(zombie, peer)
+				zombie.state = "search"
+				zombie._state_timer = 2.0
 				zombie._has_goal = false
 		_grabs.erase(peer)
-	_downed[peer] = { "timer": float(p("downed_timeout")) }
 	SimClock.world.log_event("player", "Survivor %d was dragged down by the dead." % Net.player_id_for(peer))
 	Net.push_grab_state(peer, 0, 0)
 	Net.push_downed(peer, true)
@@ -519,10 +774,18 @@ func _tick_downed(delta: float) -> void:
 	for peer in _downed.keys():
 		_downed[peer].timer -= delta
 		if _downed[peer].timer <= 0.0:
-			# Game-over placeholder: respawn at town spawn, inventory intact
-			# (real death rules are a later-milestone design decision).
+			# Game-over placeholder: respawn at town spawn, inventory intact,
+			# body made whole (real death rules are a later-milestone design
+			# decision; a fresh body clears conditions, infection, trauma).
 			_downed.erase(peer)
-			SimClock.world.log_event("player", "Survivor %d succumbed (placeholder respawn)." % Net.player_id_for(peer))
+			var pid := Net.player_id_for(peer)
+			SimClock.world.player_conditions.erase(pid)
+			SimClock.world.infection_states.erase(pid)
+			_trauma.erase(peer)
+			_painkiller.erase(peer)
+			_collapsed.erase(peer)
+			_refresh_fx(pid)
+			SimClock.world.log_event("player", "Survivor %d succumbed (placeholder respawn)." % pid)
 			Net.push_downed(peer, false)
 			Net.push_respawn(peer, _town_spawn())
 
@@ -541,8 +804,232 @@ func do_revive(reviver_peer: int, target_peer: int) -> void:
 		SimClock.world.log_event("security", "Rejected out-of-range revive from survivor %d." % reviver_peer)
 		return
 	_downed.erase(target_peer)
+	# Back on your feet, not healed: trauma restarts just under the line.
+	_trauma[target_peer] = float(p("trauma_downed_threshold")) * 0.6
 	SimClock.world.log_event("player", "Survivor %d revived survivor %d." % [reviver_peer, target_peer])
 	Net.push_downed(target_peer, false)
+
+
+# ------------------------------------------------ treatment and amputation
+# Hold-durations run on the requesting client (same trust model as revive
+# and struggle cadence — documented); the host validates range, items,
+# conditions, and rate-limits the requests. Medicine comes from the
+# TREATER's inventory: co-op medicine means bringing the bandages to you.
+
+var _last_treat := {}            # treater peer -> msec of last accepted treat
+
+
+func do_treat(treater_peer: int, target_peer: int, item_name: String) -> void:
+	if SimClock.world == null or _downed.has(treater_peer):
+		return
+	var now := Time.get_ticks_msec()
+	if now - int(_last_treat.get(treater_peer, -100000)) < int(float(p("treat_min_interval")) * 1000.0):
+		return
+	var treater := players_node.get_node_or_null(str(treater_peer))
+	var target := players_node.get_node_or_null(str(target_peer))
+	if treater == null or target == null:
+		return
+	if treater_peer != target_peer \
+			and treater.global_position.distance_to(target.global_position) > 3.0:
+		SimClock.world.log_event("security", "Rejected out-of-range treat from survivor %d." % treater_peer)
+		return
+	var treater_pid := Net.player_id_for(treater_peer)
+	var target_pid := Net.player_id_for(target_peer)
+	var result: Dictionary
+	if item_name != "":
+		result = BodySystem.treat(SimClock.world, treater_pid, target_pid, item_name)
+	else:
+		# Auto-triage: first carried item that actually helps. Antibiotics
+		# only volunteer against a fever (the SYMPTOM — a strain fever
+		# qualifies too, and consuming them uselessly against it is the
+		# gamble); painkillers only when the shakes are bad.
+		result = { "ok": false, "reason": "Nothing that would help." }
+		for candidate in ["bandages", "first_aid_kit", "disinfectant", "splint", "antibiotics"]:
+			if candidate == "antibiotics" and int(_effects(target_pid).fever) <= 0:
+				continue
+			var item_id := SimClock.world.item_id_by_name(candidate)
+			if SimClock.world.player_inventory(treater_pid).get(item_id, 0) <= 0:
+				continue
+			result = BodySystem.treat(SimClock.world, treater_pid, target_pid, candidate)
+			if result.ok:
+				break
+		if not result.ok and _trauma.get(target_peer, 0.0) > 40.0:
+			result = BodySystem.treat(SimClock.world, treater_pid, target_pid, "painkillers")
+	if result.ok:
+		_last_treat[treater_peer] = now
+		if result.get("buff", "") == "painkiller":
+			_painkiller[target_peer] = float(p("painkiller_duration"))
+		_refresh_fx(target_pid)
+		if treater_peer != target_peer:
+			Net.push_impression(target_peer, "Hands steadier than yours see to it. %s" % result.message)
+		_push_body_state(target_peer)
+	Net.push_treat_result(treater_peer, result)
+
+
+func do_amputate(requester_peer: int, target_peer: int, location: String) -> void:
+	if SimClock.world == null or _downed.has(requester_peer):
+		return
+	var requester := players_node.get_node_or_null(str(requester_peer))
+	var target := players_node.get_node_or_null(str(target_peer))
+	if requester == null or target == null:
+		return
+	if requester_peer != target_peer \
+			and requester.global_position.distance_to(target.global_position) > 3.0:
+		SimClock.world.log_event("security", "Rejected out-of-range amputation from survivor %d." % requester_peer)
+		return
+	# The blade is the requester's problem: self-amputation needs your own.
+	var requester_pid := Net.player_id_for(requester_peer)
+	var machete_id := SimClock.world.item_id_by_name("machete")
+	if SimClock.world.player_inventory(requester_pid).get(machete_id, 0) <= 0:
+		Net.push_treat_result(requester_peer, { "ok": false, "reason": "You need a blade for that." })
+		return
+	var target_pid := Net.player_id_for(target_peer)
+	# Clients don't pick limbs (they don't hold the condition truth): an
+	# empty location means "the freshest limb bite still inside the window".
+	if location == "":
+		var best_tick := -1
+		for row in SimClock.world.conditions_for(target_pid):
+			if row.condition == "bite" and BodySystem.LIMBS.has(row.location) \
+					and int(row.tick_applied) > best_tick \
+					and SimClock.world.current_tick - int(row.tick_applied) <= int(p("amputation_window_ticks")):
+				best_tick = int(row.tick_applied)
+				location = row.location
+		if location == "":
+			Net.push_treat_result(requester_peer, { "ok": false, "reason": "No fresh bite worth the blade." })
+			return
+	# The prevention roll is hidden like every other roll in this file; the
+	# result dict's chain_severed never leaves the host (see push below).
+	var prevented: bool = _rng.randf() < float(p("amputation_prevent_chance"))
+	var result := BodySystem.amputate(SimClock.world, target_pid, location, prevented)
+	if not result.ok:
+		Net.push_treat_result(requester_peer, { "ok": false, "reason": result.reason })
+		return
+	add_trauma(target_peer, float(p("trauma_amputation")))
+	_refresh_fx(target_pid)
+	Net.push_impression(target_peer, "White fire, then nothing where your %s was." %
+		BodySystem.location_label(location))
+	# SECRECY: the pushed result says only that the limb came off — whether
+	# the chain was severed is exactly what nobody gets to know.
+	Net.push_treat_result(requester_peer, { "ok": true, "message": "It's done." })
+	_push_body_state(target_peer)
+	bus.emit_loud(target.global_position, 24.0, "scream", 20.0, target_pid)
+
+
+# ------------------------------------------------------------ firearms (M5)
+# One pistol, host-resolved raycasts, and the loudest event in the game. The
+# magazine is session pacing only: rounds stay in the owner's inventory and
+# are consumed (ledgered) per shot, so conservation never sees a magazine.
+
+var _pistol_mag := {}            # peer -> rounds chambered (session state)
+var _pistol_cd := {}             # peer -> cooldown seconds
+var _reloading := {}             # peer -> seconds left
+
+
+func pistol_mag(peer: int) -> int:
+	return _pistol_mag.get(peer, 0)
+
+
+func do_shoot(peer: int) -> void:
+	if SimClock.world == null or _downed.has(peer) or _grabs.has(peer):
+		return
+	if _pistol_cd.get(peer, 0.0) > 0.0 or _reloading.has(peer):
+		return
+	var body := players_node.get_node_or_null(str(peer))
+	if body == null:
+		return
+	var pid := Net.player_id_for(peer)
+	var inv := SimClock.world.player_inventory(pid)
+	var pistol_id := SimClock.world.item_id_by_name("pistol")
+	var ammo_id := SimClock.world.item_id_by_name("pistol_ammo")
+	if inv.get(pistol_id, 0) <= 0:
+		Net.push_action_result(peer, "shoot_no_pistol", false)
+		return
+	if _pistol_mag.get(peer, 0) <= 0:
+		Net.push_action_result(peer, "shoot_empty", false)
+		return
+	if SimClock.world.consume_item("player:%d" % pid, inv, ammo_id, 1, "gunshot") < 1:
+		_pistol_mag[peer] = 0
+		Net.push_action_result(peer, "shoot_empty", false)
+		return
+	_pistol_mag[peer] = _pistol_mag[peer] - 1
+	_pistol_cd[peer] = float(p("pistol_cooldown"))
+
+	# Muzzle ray from the synced head: yaw from the body, pitch from the
+	# replicated head tilt. Bodies are excluded — no friendly fire this
+	# milestone (noted in DESIGN.md).
+	var origin: Vector3 = body.global_position + Vector3(0, 1.55, 0)
+	var pitch: float = float(body.get("sync_pitch"))
+	var direction := Basis(Vector3.UP, body.rotation.y) * Basis(Vector3.RIGHT, pitch) * Vector3(0, 0, -1)
+	var query := PhysicsRayQueryParameters3D.create(origin, origin + direction * float(p("pistol_range")))
+	var excludes: Array[RID] = []
+	for player in players_node.get_children():
+		excludes.append(player.get_rid())
+	query.exclude = excludes
+	var hit: Dictionary = body.get_world_3d().direct_space_state.intersect_ray(query)
+
+	var outcome := "shot_miss"
+	if hit and hit.collider is Zombie and hit.collider.state != "dead":
+		var zombie: Zombie = hit.collider
+		var local_y: float = hit.position.y - zombie.global_position.y
+		if local_y > 1.25:
+			# Headshot: decisive.
+			zombie.die()
+			_on_zombie_killed(zombie, peer)
+			outcome = "shot_kill"
+		elif local_y > 0.65:
+			# Body: two hits' worth — drops on the wounded, staggers the rest.
+			zombie.hits_taken += 2
+			if zombie.hits_taken >= int(p("z_hits_to_kill")):
+				zombie.die()
+				_on_zombie_killed(zombie, peer)
+				outcome = "shot_kill"
+			else:
+				zombie.apply_stagger(zombie.global_position - origin, 3.2)
+				outcome = "shot_hit"
+		else:
+			# Limb: a stagger and a wound.
+			if zombie.apply_hit(zombie.global_position - origin):
+				_on_zombie_killed(zombie, peer)
+				outcome = "shot_kill"
+			else:
+				outcome = "shot_hit"
+
+	# THE NOISE. A tier above everything: firing in town is a decision about
+	# the next ten minutes, and it goes through the same pipeline as every
+	# other loud thing in this world.
+	bus.emit_loud(origin, float(p("pistol_noise_micro")), "gunshot",
+		float(p("pistol_noise_sim")), pid)
+	Net.push_action_result(peer, outcome, outcome == "shot_kill")
+
+
+func do_reload(peer: int) -> void:
+	if SimClock.world == null or _reloading.has(peer) or _downed.has(peer):
+		return
+	var pid := Net.player_id_for(peer)
+	var inv := SimClock.world.player_inventory(pid)
+	var pistol_id := SimClock.world.item_id_by_name("pistol")
+	var ammo_id := SimClock.world.item_id_by_name("pistol_ammo")
+	if inv.get(pistol_id, 0) <= 0 or inv.get(ammo_id, 0) <= 0:
+		Net.push_action_result(peer, "reload_nothing", false)
+		return
+	if _pistol_mag.get(peer, 0) >= int(p("pistol_mag_size")):
+		return
+	_reloading[peer] = float(p("pistol_reload_time"))
+	Net.push_action_result(peer, "reload_started", true)
+
+
+func _tick_firearms(delta: float) -> void:
+	for peer in _pistol_cd.keys():
+		_pistol_cd[peer] = maxf(0.0, _pistol_cd[peer] - delta)
+	for peer in _reloading.keys():
+		_reloading[peer] -= delta
+		if _reloading[peer] <= 0.0:
+			_reloading.erase(peer)
+			var pid := Net.player_id_for(peer)
+			var ammo_id := SimClock.world.item_id_by_name("pistol_ammo")
+			var available: int = SimClock.world.player_inventory(pid).get(ammo_id, 0)
+			_pistol_mag[peer] = mini(int(p("pistol_mag_size")), available)
+			Net.push_action_result(peer, "reload_done", true)
 
 
 func _town_spawn() -> Vector3:
@@ -554,16 +1041,39 @@ func _town_spawn() -> Vector3:
 
 
 ## Acceptance helper: force one interior zombie into a specific (assembled)
-## building, drawn from the nearest region like any ambient embodiment.
+## building, drawn from the nearest region like any ambient embodiment — or
+## the deepest remaining pool when hordes have drained the local one (it's a
+## debug tap, not a spawner; conservation still holds to the fraction: found
+## in M5, the old version leaked a partial draw when the region ran dry).
 func debug_spawn_interior(building_id: int) -> bool:
 	if SimClock.world == null or streamer == null or not streamer.is_full(building_id):
 		return false
 	var b: Dictionary = SimClock.world.buildings[building_id]
 	var region_id: int = SimClock.world.nearest_region_id(b.x, b.y)
-	if SimClock.world.draw_ambient(region_id, 1.0) < 1.0:
+	if SimClock.world.regions[region_id].density < 1.0:
+		for rid in SimClock.world.regions:
+			if SimClock.world.regions[rid].density > SimClock.world.regions[region_id].density:
+				region_id = rid
+	var drawn := SimClock.world.draw_ambient(region_id, 1.0)
+	if drawn < 1.0:
+		SimClock.world.return_zombies("region", region_id, drawn, b.x, b.y)
 		return false
 	_spawn_zombie(_interior_spawn_pos(building_id), "region", region_id, building_id)
 	return true
+
+
+## Session end: every live body folds back into the abstract counts before
+## the world flushes. Without this, a saved world is permanently short by
+## the embodied count at quit — an M4 leak the M5 conservation gate caught
+## (the identity now audits across sessions, not just within one).
+func dissolve_all() -> void:
+	if SimClock.world == null:
+		return
+	for zombie in zombies_node.get_children():
+		if zombie.state != "dead" and not zombie.is_queued_for_deletion():
+			SimClock.world.return_zombies(zombie.source_kind, zombie.source_id, 1.0,
+				zombie.global_position.x, zombie.global_position.z)
+			zombie.queue_free()
 
 
 ## Runtime conservation identity, embodied term included.

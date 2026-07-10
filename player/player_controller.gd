@@ -38,6 +38,27 @@ var _revive_hold := 0.0
 var _viewmodel: Node3D
 var _swing_tween: Tween
 
+# Milestone 5: the body, client side. `body_fx` is the host-pushed effect
+# summary for the LOCAL player (symptoms and multipliers, never sources);
+# `look` is the host-broadcast visible body for THIS instance (sweat,
+# pallor, limp, stumble) that other players read at a glance.
+var body_fx := { "speed_mult": 1.0, "sprint_ok": true, "windup_mult": 1.0,
+	"sway": 0.0, "treat_mult": 1.0, "fever": 0, "bleeding": 0, "trauma": 0.0,
+	"painkiller": false }
+var look := {}
+var selected_slot := "melee"    # "melee" | "pistol"
+var _pistol_viewmodel: Node3D
+var _treat_hold := 0.0
+var _examine_hold := 0.0
+var _amputate_hold := 0.0
+var _sway_phase := 0.0
+var _limp_phase := 0.0
+var _stumble_visual := 0.0
+var _stumble_timer := 0.0
+var _remote_last_pos := Vector3.ZERO
+var _body_mat: StandardMaterial3D
+var _tuning: Dictionary
+
 var bot_mode := false       # CLI: auto-walk for MP/streaming acceptance
 var bot_waypoints: Array = []   # world positions; walked in order, then idle
 var bot_speed := 6.0
@@ -50,6 +71,8 @@ var _bot_stuck_timer := 0.0
 var _bot_detour_side := 1.0
 var _bot_detour := false
 var _bot_detour_len := 18.0
+
+var _aimed_body: PlayerController = null
 
 var head: Node3D
 var first_person_rig: Node3D
@@ -72,13 +95,14 @@ func _init() -> void:
 	_collision.position.y = CAPSULE_HEIGHT * 0.5
 	add_child(_collision)
 
-	# Debug capsule so other players see a body.
+	# Debug capsule so other players see a body (per-instance material: the
+	# M5 appearance channel tints it — pallor, sweat sheen).
 	var mesh := CapsuleMesh.new()
 	mesh.radius = 0.35
 	mesh.height = CAPSULE_HEIGHT
-	var mat := StandardMaterial3D.new()
-	mat.albedo_color = Color(0.85, 0.55, 0.25)
-	mesh.material = mat
+	_body_mat = StandardMaterial3D.new()
+	_body_mat.albedo_color = Color(0.85, 0.55, 0.25)
+	mesh.material = _body_mat
 	_body_mesh = MeshInstance3D.new()
 	_body_mesh.mesh = mesh
 	_body_mesh.position.y = CAPSULE_HEIGHT * 0.5
@@ -120,6 +144,8 @@ func is_local() -> bool:
 func _ready() -> void:
 	Net.ready_set_changed.connect(_refresh_sync_visibility)
 	_refresh_sync_visibility()
+	_tuning = JSON.parse_string(FileAccess.get_file_as_string("res://data/worldgen_params.json")).tuning
+	Net.appearance_changed.connect(_on_appearance)
 	if is_local():
 		_body_mesh.visible = false
 		first_person_rig.activate()
@@ -127,6 +153,7 @@ func _ready() -> void:
 		_hud.setup(self)
 		add_child(_hud)
 		_build_viewmodel()
+		_build_pistol_viewmodel()
 		Net.downed_changed.connect(func(down: bool):
 			is_downed = down
 			grab_count = 0 if down else grab_count)
@@ -134,13 +161,44 @@ func _ready() -> void:
 		Net.respawn_at.connect(func(pos: Vector3):
 			position = pos
 			is_downed = false
-			grab_count = 0)
+			grab_count = 0
+			body_fx = { "speed_mult": 1.0, "sprint_ok": true, "windup_mult": 1.0,
+				"sway": 0.0, "treat_mult": 1.0, "fever": 0, "bleeding": 0,
+				"trauma": 0.0, "painkiller": false })
 		Net.action_result.connect(_on_action_result)
-		Net.weapon_state_changed.connect(func(has: bool): _viewmodel.visible = has)
+		Net.weapon_state_changed.connect(_on_weapon_state)
+		Net.body_state_changed.connect(func(fx: Dictionary): body_fx = fx)
+		Net.stumble_pushed.connect(_on_stumble)
 		if not bot_mode:
 			Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
 	else:
 		set_process_unhandled_input(false)
+
+
+func _on_weapon_state(melee: bool, pistol: bool) -> void:
+	if not pistol and selected_slot == "pistol":
+		selected_slot = "melee"
+	if not melee and pistol:
+		selected_slot = "pistol"
+	_refresh_viewmodels(melee, pistol)
+
+
+func _refresh_viewmodels(melee: bool, pistol: bool) -> void:
+	_viewmodel.visible = melee and selected_slot == "melee"
+	_pistol_viewmodel.visible = pistol and selected_slot == "pistol"
+
+
+## Host-pushed shove-off: a stagger you feel, not a number you read.
+func _on_stumble(dir: Vector3) -> void:
+	velocity += dir * 2.4
+	_stumble_visual = 1.0
+
+
+## Everyone applies broadcast appearances to the matching body — this is how
+## a partner's sweat and limp become visible with no UI disclosure.
+func _on_appearance(peer: int, new_look: Dictionary) -> void:
+	if str(peer) == str(name):
+		look = new_look
 
 
 ## Only the authority instance's visibility matters; calling it everywhere is
@@ -169,16 +227,31 @@ func _unhandled_input(event: InputEvent) -> void:
 	elif event.is_action_pressed("shove") and not is_downed and grab_count == 0:
 		Net.request_shove()
 		_play_shove_anim()
+	elif event.is_action_pressed("slot1"):
+		selected_slot = "melee"
+		_refresh_viewmodels(Net.has_weapon, Net.has_pistol)
+	elif event.is_action_pressed("slot2"):
+		selected_slot = "pistol"
+		_refresh_viewmodels(Net.has_weapon, Net.has_pistol)
+	elif event.is_action_pressed("reload") and not is_downed and grab_count == 0:
+		Net.request_reload()
 	elif event.is_action_pressed("attack") and Input.mouse_mode == Input.MOUSE_MODE_CAPTURED \
 			and not is_downed and grab_count == 0:
-		Net.request_attack()
+		if selected_slot == "pistol" and Net.has_pistol:
+			Net.request_shoot()
+		else:
+			Net.request_attack()
 
 
 func _physics_process(delta: float) -> void:
 	if not is_local():
-		# Remote body: synchronizer drives position; just mirror crouch/pitch.
+		# Remote body: synchronizer drives position; mirror crouch/pitch and
+		# wear the broadcast appearance (sweat, pallor, limp, stumble).
 		head.rotation.x = sync_pitch
 		_apply_crouch_visual()
+		var remote_speed := (global_position - _remote_last_pos).length() / maxf(delta, 0.001)
+		_remote_last_pos = global_position
+		_apply_look_visuals(delta, remote_speed)
 		return
 
 	if bot_mode:
@@ -212,6 +285,8 @@ func _physics_process(delta: float) -> void:
 		return
 
 	_tick_revive_hold(delta)
+	_tick_holds(delta)
+	_tick_local_fx(delta)
 
 	if not is_on_floor():
 		velocity.y -= GRAVITY * delta
@@ -219,9 +294,12 @@ func _physics_process(delta: float) -> void:
 		velocity.y = JUMP_VELOCITY
 
 	is_crouching = Input.is_action_pressed("crouch")
+	# Leg conditions gate the sprint and drag the stride — the host decides
+	# the multipliers (body_fx is pushed truth), the body just obeys them.
 	is_sprinting = Input.is_action_pressed("sprint") and not is_crouching \
-		and Input.is_action_pressed("move_forward")
+		and Input.is_action_pressed("move_forward") and bool(body_fx.sprint_ok)
 	var target_speed := SPRINT_SPEED if is_sprinting else (CROUCH_SPEED if is_crouching else WALK_SPEED)
+	target_speed *= float(body_fx.speed_mult)
 
 	var input_dir := Input.get_vector("move_left", "move_right", "move_forward", "move_back")
 	var direction := (transform.basis * Vector3(input_dir.x, 0, input_dir.y)).normalized()
@@ -254,10 +332,13 @@ func _update_aim() -> void:
 	var hit := get_world_3d().direct_space_state.intersect_ray(query)
 	var target: Interactable = null
 	var revive_target: PlayerController = null
+	_aimed_body = null
 	if hit and hit.collider is Interactable and hit.collider.kind != "":
 		target = hit.collider
-	elif hit and hit.collider is PlayerController and hit.collider.is_downed:
-		revive_target = hit.collider
+	elif hit and hit.collider is PlayerController:
+		_aimed_body = hit.collider
+		if hit.collider.is_downed:
+			revive_target = hit.collider
 	if revive_target != _revive_target:
 		_revive_target = revive_target
 		if _hud != null:
@@ -293,6 +374,124 @@ func _tick_revive_hold(delta: float) -> void:
 			Net.request_revive(str(_revive_target.name).to_int())
 	else:
 		_revive_hold = 0.0
+
+
+# ------------------------------------------------------ M5: body, client half
+
+## Hold-to-act: treat (self or the player under the crosshair), self-examine,
+## amputate. Durations come from tuning; arm conditions stretch your own
+## treatment (treat_mult is host truth). Diegetic throughout — progress is a
+## sentence, not a bar.
+func _tick_holds(delta: float) -> void:
+	if _hud != null and _hud.ui_blocking():
+		return
+	# Treat: aimed player takes priority; empty item means host auto-triage.
+	if Input.is_action_pressed("treat"):
+		var other := _aimed_body if _aimed_body != null and is_instance_valid(_aimed_body) \
+			and global_position.distance_to(_aimed_body.global_position) < 2.8 else null
+		var base := float(_tuning.treat_other_duration) if other != null else float(_tuning.treat_self_duration)
+		var need := base * float(body_fx.treat_mult)
+		_treat_hold += delta
+		if _hud != null and _treat_hold > 0.0:
+			_hud.show_message(("Treating them... %d%%" if other != null else "Treating yourself... %d%%")
+				% int(clampf(_treat_hold / need, 0.0, 1.0) * 100.0))
+		if _treat_hold >= need:
+			_treat_hold = -0.8
+			Net.request_treat(str(other.name).to_int() if other != null else str(name).to_int(), "")
+	else:
+		_treat_hold = 0.0
+	# Self-examine: a long look at your own body.
+	if Input.is_action_pressed("examine"):
+		_examine_hold += delta
+		if _examine_hold >= 0.9:
+			_examine_hold = -2.0
+			Net.request_examine()
+	else:
+		_examine_hold = 0.0
+	# Amputate: the mercy mechanic. Hold G on yourself or a bitten partner —
+	# the host picks the limb (the client doesn't hold that truth).
+	if Input.is_action_pressed("amputate"):
+		var other := _aimed_body if _aimed_body != null and is_instance_valid(_aimed_body) \
+			and global_position.distance_to(_aimed_body.global_position) < 2.8 else null
+		_amputate_hold += delta
+		if _hud != null:
+			_hud.show_message("Steadying the blade... %d%%" % int(clampf(_amputate_hold / 2.2, 0.0, 1.0) * 100.0))
+		if _amputate_hold >= 2.2:
+			_amputate_hold = -1.5
+			Net.request_amputate(str(other.name).to_int() if other != null else str(name).to_int(), "")
+	else:
+		_amputate_hold = 0.0
+
+
+## First-person condition feedback that lives on the camera: fever sway and
+## the stumble jolt. Vignette/desaturation/blood live in the HUD shader.
+func _tick_local_fx(delta: float) -> void:
+	var sway := float(body_fx.sway)
+	_sway_phase += delta * (0.9 + float(body_fx.fever) * 0.5)
+	_stumble_visual = maxf(0.0, _stumble_visual - delta * 1.8)
+	var camera: Camera3D = first_person_rig.camera
+	camera.rotation.z = sin(_sway_phase) * 0.022 * sway \
+		+ _stumble_visual * 0.14 * sin(_stumble_visual * 18.0)
+	camera.rotation.x = cos(_sway_phase * 0.7) * 0.012 * sway
+
+
+## Remote body symptoms: pallor drains the capsule's color, sweat adds sheen,
+## leg trouble reads as a hitching bob, late fevers stumble. No labels.
+func _apply_look_visuals(delta: float, speed: float) -> void:
+	if look.is_empty() or _body_mat == null:
+		return
+	var pallor := float(look.get("pallor", 0.0))
+	_body_mat.albedo_color = Color(0.85, 0.55, 0.25).lerp(Color(0.78, 0.76, 0.7), pallor)
+	_body_mat.roughness = 1.0 - (0.45 if look.get("sweat", false) else 0.0)
+	var limp := float(look.get("limp", 0.0))
+	if speed > 0.5 and limp > 0.0:
+		_limp_phase += delta * speed * 3.4
+		_body_mesh.position.y = _capsule.height * 0.5 + absf(sin(_limp_phase)) * 0.09 * limp
+	else:
+		_body_mesh.position.y = lerpf(_body_mesh.position.y, _capsule.height * 0.5, 0.2)
+	if look.get("stumble", false):
+		_stumble_timer -= delta
+		if _stumble_timer <= 0.0:
+			_stumble_timer = randf_range(3.0, 7.0)
+			_stumble_visual = 1.0
+	_stumble_visual = maxf(0.0, _stumble_visual - delta * 1.6)
+	_body_mesh.rotation.z = _stumble_visual * 0.2 * sin(_stumble_visual * 14.0)
+
+
+func _build_pistol_viewmodel() -> void:
+	# Same procedural-boxes tier as the crowbar (animation debt is a standing
+	# note): slide, grip, and a muzzle kick tween on fire.
+	_pistol_viewmodel = Node3D.new()
+	_pistol_viewmodel.name = "PistolViewmodel"
+	var steel := StandardMaterial3D.new()
+	steel.albedo_color = Color(0.16, 0.16, 0.18)
+	var slide := MeshInstance3D.new()
+	var slide_mesh := BoxMesh.new()
+	slide_mesh.size = Vector3(0.035, 0.045, 0.19)
+	slide_mesh.material = steel
+	slide.mesh = slide_mesh
+	_pistol_viewmodel.add_child(slide)
+	var grip := MeshInstance3D.new()
+	var grip_mesh := BoxMesh.new()
+	grip_mesh.size = Vector3(0.032, 0.1, 0.045)
+	grip_mesh.material = steel
+	grip.mesh = grip_mesh
+	grip.position = Vector3(0, -0.06, 0.06)
+	grip.rotation_degrees = Vector3(12, 0, 0)
+	_pistol_viewmodel.add_child(grip)
+	_pistol_viewmodel.position = Vector3(0.26, -0.22, -0.42)
+	_pistol_viewmodel.visible = false
+	first_person_rig.camera.add_child(_pistol_viewmodel)
+
+
+func _play_shot_anim() -> void:
+	if _pistol_viewmodel == null or not _pistol_viewmodel.visible:
+		return
+	var tween := create_tween()
+	tween.tween_property(_pistol_viewmodel, "position:z", -0.36, 0.03)
+	tween.parallel().tween_property(_pistol_viewmodel, "rotation_degrees:x", 9.0, 0.03)
+	tween.tween_property(_pistol_viewmodel, "position:z", -0.42, 0.16)
+	tween.parallel().tween_property(_pistol_viewmodel, "rotation_degrees:x", 0.0, 0.16)
 
 
 func _build_viewmodel() -> void:
@@ -331,6 +530,23 @@ func _on_action_result(kind: String, flag: bool) -> void:
 		"attack_hit":
 			if flag and _hud != null:
 				_hud.show_message("Dropped one.")
+		"shot_kill", "shot_hit", "shot_miss":
+			_play_shot_anim()
+		"shoot_empty":
+			if _hud != null:
+				_hud.show_message("Click. [R] to reload.")
+		"shoot_no_pistol":
+			if _hud != null:
+				_hud.show_message("You don't have a gun.")
+		"reload_started":
+			if _hud != null:
+				_hud.show_message("Reloading...")
+		"reload_done":
+			if _hud != null:
+				_hud.show_message("Ready.")
+		"reload_nothing":
+			if _hud != null:
+				_hud.show_message("No ammunition left.")
 
 
 func _play_swing_anim() -> void:

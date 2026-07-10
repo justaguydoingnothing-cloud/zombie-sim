@@ -456,3 +456,204 @@ inside the same budget; injuries/infection will want per-zombie attack
 resolution rather than the binary grab; and the director's O(zombies x
 players) scans plus O(buildings) interior queries want spatial hashing
 before either population grows.
+
+# Milestone 5: The Body
+
+## THE SECRECY LAW (the milestone's soul, and a standing rule)
+
+A bite's consequence exists ONLY on the host. The `infection_state` table is
+never replicated to any client -- including the bitten player's own. The
+mechanical enforcement is layered:
+
+- `BodySystem` is the single producer of everything a client may learn about
+  a body: `effects()` (multipliers for the owner), `appearance()` (visible
+  symptoms for everyone), `examine_text()` (self-examine prose). Each speaks
+  strictly in symptoms; the strain feeds the SAME `fever` channel the
+  mundane wound infection feeds, so the payloads are indistinguishable by
+  construction, not by discipline.
+- The replicated event-log tail filters out `body` and `infection` rows
+  (they exist in the database for forensics/acceptance SQL only).
+- Examine never names an infection: both kinds surface as the same "the
+  wound looks angry" line. Antibiotics consume, report the same sentence
+  either way, and cure only the mundane kind -- the fever breaking (or not)
+  days later is the only answer anyone gets.
+- Verified mechanically: the acceptance probe joins with a capture hook on
+  every authority-to-client RPC (`Net.capture`), gets bitten, and greps
+  every byte received for infection tokens (none) while confirming the
+  symptoms DID arrive; it also walks its own scene tree for
+  infection-smelling properties. Synchronizer property lists are
+  code-authored constants (position/rotation/pitch/crouch/sprint/downed),
+  audited by reading.
+
+## Pathfinding: plan-derived nav grids (the noted choice)
+
+The mandate allowed precomputed nav data if runtime baking couldn't fit the
+streaming budget. We went further: NavigationServer baking was rejected
+outright, because the deterministic plan already IS walkability truth. The
+same colbox/furniture/door ops that author collision boxes are rasterized
+into a 0.5 m grid per building at assembly time (microseconds, inside the
+existing budgeted plan step -- no template precomputation needed since exact
+per-building grids are this cheap), plus one 3 m town grid with conservative
+per-type footprints blocked. A* with octile heuristic, no corner cutting,
+LOS string-pulling; supercover line-of-sight for "is the straight line
+clear". Nav and physics can never disagree because they compile from the
+same ops.
+
+- HOST-ONLY: zombies are the only consumers; clients hold no nav data.
+  Indoor grids follow the host's assembly bubble (registered on
+  building-full, freed on dissolve). Zombies near remote players whose
+  buildings the host hasn't assembled fall back to M4 straight-line -- the
+  host lacks that geometry anyway (pre-existing coarseness, still noted).
+- Doors are a dynamic cell layer: closed = impassable (zombies can't work
+  handles); toggles flip cells live. A chase that needs a closed door routes
+  to it and bumps -- the thumping is the telegraphed feedback, not a bug.
+- Indoor/outdoor stitching goes through exterior doors only, picking the
+  door that minimizes the two-leg detour, preferring open leaves.
+- Budget: 4 path requests per frame, per-zombie repath cooldown 0.5 s,
+  partial paths toward the closest approach on expansion-cap hits. Measured
+  in the pursuit acceptance: worst path 1.8 ms, typical 0.1-0.8 ms, well
+  under the AI budget alongside everything else.
+- Search now sweeps THROUGH the space: last-seen position first, then
+  random walkable points around it (rooms when indoors). A searching zombie
+  ignores faint noises (sight still upgrades to chase) -- and no zombie
+  investigates its own bumps anymore (micro-noises carry a source id).
+
+## Attack resolution (the grab binary is gone)
+
+Each zombie in contact range rolls a hidden host-side d20 per attempt on a
+1.3-2.1 s cooldown. Modifiers: target sprinting -3 / moving -1 / still +1,
+mid-swing +2, +1 per extra zombie in contact (cap +4), grabbed +4, downed
++6, plus the target's fever level. Margin bands over 11: miss / shove-off
+(stumble, no wound; sprint-stumbles can sprain an ankle) / scratch /
+laceration / and at 9+ a grab latch -- or, ONLY while the target is grabbed
+or downed, a 30% bite. Wound locations roll weighted tables (arms lead
+standing, legs lead against crawlers). Grabs persist as a struggle state but
+no longer count toward downed.
+
+TRAUMA replaces three-grabs: shove-off 4, scratch 8, laceration 16, bite 30,
+amputation 70, bleeding drains ~0.9/s per severity; downed at 100. It decays
+3/s when no zombie is within 14 m, 0.8/s otherwise; painkillers multiply
+accumulation by 0.35 for 90 s. A pile still downs fast through sheer attack
+volume (~12 trauma per attempt at full pack bonus). Tuning intent, verified
+in acceptance: one scratch is a warning (8 trauma, sev-1 wound), a
+laceration is a real problem (16 + bleeding + a movement/arm penalty), and
+fighting on wounded is a spiral (fever raises attack rolls against you,
+bleeding eats your trauma headroom, leg wounds close the sprint escape).
+
+## The condition stack
+
+`player_conditions` (player, location, condition, severity 1-3, tick,
+treated). Locations: head/torso/L-R arm/L-R leg (+ the pseudo-location
+"body" for fever). Effects aggregate in `BodySystem.effects()`: legs -7%
+speed per severity and sprint gated at 2+; arms +15% melee wind-up, +sway,
++25% self-treatment time per severity; splinted fractures/sprains count as
+severity 1 (stabilized, not healed). Two clocks by design: combat trauma and
+bleeding drain are real-time in the director (session shock, not persisted);
+infection rolls, fever development, and natural healing are per-sim-day
+inside `advance_tick`, consuming `world.rng` deterministically (players
+sorted, conditions in insertion order) so fast-forward drives them and
+save/reload replays them. Combat rolls use the director's rng -- player
+actions still consume no sim rng (M2 law intact). Untreated scratches roll
+22%/day and lacerations 38%/day for mundane `wound_infection`; disinfectant
+(early) marks wounds treated so the roll never happens; antibiotics (late)
+cure it. Infected wounds don't heal until cured.
+
+## The infection chain
+
+Bite -> immediate hidden establishment roll (72%; surviving the bite's
+consequence is meaningfully possible) recorded host-only. Established chains
+roll 55%/day (starting the day after the bite) to advance a stage:
+1 = warm (fever 1), 2 = sweat/pallor visible on the model + appetite loss,
+3 = heavy distortion + stumbles, 4 = terminal collapse (downed, short timer,
+placeholder death). Expected span ~7 in-game days, observed 4-9 across
+seeds -- no two clocks identical. Stages surface exclusively through the
+fever channel, appearance flags, and impressions that read identically to a
+mundane infection through stage 2. Amputation: within 30 ticks (5 in-game
+hours) of a limb bite, severing the limb (a machete in the cutter's hands --
+your own or a partner's) gives an 80% chance the chain never establishes,
+at the cost of 70 trauma (usually downing), a bleeding stump, and a
+permanent `amputation` condition. The client never picks the limb -- it
+doesn't hold the condition truth; the host picks the freshest windowed bite.
+NOTE the timescale tension: sim days are 2.4 real minutes at 1x, so the
+chain plays out over ~15-25 real minutes. Fine for the prototype; a later
+milestone may re-map tick length near players.
+
+## Treatment and the consumption ledger
+
+Bandages stop bleeding; disinfectant treats fresh wounds; splints stabilize
+fractures/sprains; painkillers suppress trauma (director buff); antibiotics
+cure the mundane infection and -- deliberately, silently -- do nothing to
+the strain. First-aid kits act as bandage+disinfectant+splint. Treatment is
+a client-side hold (4 s self, 2.5 s co-op, stretched by the TREATER's arm
+conditions) with host validation of range/items/conditions and a rate limit;
+hold cadence remains client-trusted like struggle mashing (documented M4
+trust posture). Medicine comes from the treater's inventory -- co-op
+medicine is genuinely better: faster hold AND your packmate's supplies.
+
+CONSERVATION EVOLVED: `SimWorld.consume_item` is the only door out of the
+world -- it decrements an inventory and appends a `consumption_log` row
+(tick, owner, item, qty, reason) in the same call. The identity is now
+containers + groups + players + logged consumption == generation, exact;
+`--dump-totals` reports held/consumed/sum. Scavenger groups don't consume
+yet (that arrives with the needs system) but the ledger is the pattern.
+Firearm rounds go through the same door (reason "gunshot").
+
+## Firearms
+
+One pistol. The magazine is session pacing only (12 rounds, 2.2 s reload):
+rounds stay in the owner's inventory and are consumed per shot, so
+conservation never sees a magazine (a saved world forgets chambered state --
+you reload on session start; noted, acceptable). Host resolves a raycast
+from the synced head (yaw + replicated pitch); players are excluded -- no
+friendly fire this milestone. Hit height picks the outcome: head decisive
+(kill), torso two hits' worth (drops the wounded, staggers the fresh), limb
+one hit + stagger. THE NOISE: sim magnitude 150 -- above raids (130), the
+previous loudest thing -- with a 140 m micro radius so every embodied zombie
+hears it; it enters the same M1 pipeline as every other loud event, and the
+acceptance run shows a horde retargeting onto the shot. Firing in town is a
+decision about the next ten minutes.
+
+## Diegetic feedback channels (the binding rule, written down)
+
+No bars, numbers, or status icons for anything body-related. Every current
+and future condition uses exactly these channels:
+
+1. FIRST-PERSON SCREEN: full-screen shader -- trauma = vignette +
+   desaturation with a pulse (the heartbeat's visual stand-in), bleeding =
+   blood creep at the edges; fever = camera sway (roll/pitch oscillation).
+2. AUDIO: fever muffles the hearing indicator (quiet pings drop, the rest
+   dim). Real audio assets remain the M4 debt; the indicator stays the
+   mechanical stand-in for both channels.
+3. ANIMATION (visible to others): pallor drains the body color, sweat adds
+   sheen, leg trouble is a hitching bob, late fever stumbles -- broadcast as
+   symptom flags (`appearance`), applied by every client to the matching
+   body. Co-op suspicion needs no UI.
+4. IMPRESSIONS: short second-person text on STATE CHANGES only ("You feel
+   warm. Probably nothing."), so they repeat rarely by construction.
+5. SELF-EXAMINE (hold X): host-composed prose of what the character can
+   perceive -- wounds, dressings, "the wound looks angry", fever -- never
+   sources, never numbers, never the infection truth.
+
+## Debts and trust notes carried forward
+
+- Player bodies are still debug capsules: guard-arm posture and limp read as
+  tint/bob/stumble on a capsule. Real character models will inherit the
+  appearance flags as animation drivers.
+- Client-trusted: movement (and thus condition speed multipliers), struggle
+  cadence, treatment hold cadence. Host-validated: range, items, conditions,
+  rate limits, all rolls, all outcomes.
+- No friendly fire; no suppressors; one gun tier by design this milestone.
+- `debug_spawn_interior` leaked a fractional draw when a region ran dry
+  (M4 bug, found by the M5 conservation gate) -- fixed; the helper now taps
+  the deepest pool.
+
+## What M6 (needs) will want from this architecture
+
+Hunger/thirst/sleep/temperature/morale slot in as body-layer state with the
+same shape: per-player rows progressed by `advance_tick` on the
+deterministic rng, effects merged into `BodySystem.effects()`, surfaced only
+through the five channels, satisfied by `consume_item` (the ledger already
+distinguishes reasons -- "meal" sits next to "treatment" and "gunshot").
+Group consumption uses the same call with `group:N` owners. Sleep and
+temperature will want the day/night and interior flags the sight model
+already reads; morale will want the event log it already writes.

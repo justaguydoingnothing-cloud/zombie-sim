@@ -58,13 +58,24 @@ func save_world() -> bool:
 
 
 ## Saves (if a world is open) and drops it. Returns false if the save failed.
+## Embodied zombies fold back into the sim first — a saved world must never
+## be short the bodies that happened to be walking at quit (M5 fix; the
+## cross-session conservation audit caught the leak).
 func close_world() -> bool:
 	var saved := true
 	if world != null:
+		_dissolve_embodied()
 		saved = save_world()
 	world = null
 	speed = Speed.PAUSED
 	return saved
+
+
+func _dissolve_embodied() -> void:
+	var scene := get_tree().current_scene
+	var director := scene.get_node_or_null("ZombieDirector") if scene != null else null
+	if director != null:
+		director.dissolve_all()
 
 
 func set_speed(new_speed: int) -> void:
@@ -101,4 +112,5 @@ func _process(delta: float) -> void:
 
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_WM_CLOSE_REQUEST and world != null and multiplayer.is_server():
+		_dissolve_embodied()
 		world.flush_to_db()

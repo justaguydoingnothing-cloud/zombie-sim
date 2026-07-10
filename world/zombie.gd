@@ -36,6 +36,14 @@ var grabbed_peer := -1
 var _tuning: Dictionary
 var _goal := Vector3.ZERO
 var _has_goal := false
+# Navigation (M5): waypoints from the host NavService; empty + _nav_direct
+# means the straight line was clear when last checked.
+var _path := PackedVector3Array()
+var _path_i := 0
+var _path_goal := Vector3.INF
+var _nav_direct := false
+var _repath_timer := 0.0
+var _search_points: Array = []
 var _pause_timer := 0.0
 var _state_timer := 0.0
 var _perception_timer := 0.0
@@ -44,6 +52,8 @@ var _chase_vocal_timer := 0.0
 var _chase_sim_noise_timer := 0.0
 var _bump_timer := 0.0
 var _grab_cooldown := 0.0
+var _attack_timer := 0.0     # per-zombie attack attempt cooldown (M5)
+var _attack_anim_timer := 0.0
 var _target_peer := -1
 var _last_seen := Vector3.ZERO
 var _lost_timer := 0.0
@@ -195,15 +205,17 @@ func _physics_process(delta: float) -> void:
 	if _vocal_timer <= 0.0:
 		_vocal_timer = randf_range(6.0, 14.0)
 		if _director != null and state != "chase":
-			_director.bus.emit_micro(global_position, randf_range(8.0, 12.0), "zombie_groan")
+			_director.bus.emit_micro(global_position, randf_range(8.0, 12.0), "zombie_groan", zombie_id)
 
 
 func _perceive() -> void:
 	# Hearing first (cheap), sight second (raycast only inside the cone).
 	if _director == null:
 		return
-	if state != "chase":
-		var heard: Dictionary = _director.bus.loudest_audible(global_position)
+	# Hearing never interrupts an active search (M5): a zombie sweeping the
+	# rooms for a lost target stays on task; sight still upgrades to chase.
+	if state != "chase" and state != "search":
+		var heard: Dictionary = _director.bus.loudest_audible(global_position, zombie_id)
 		if not heard.is_empty() and not heard.kind.begins_with("zombie_groan"):
 			if state != "investigate" or heard.pos.distance_to(_goal) > 2.0:
 				state = "investigate"
@@ -256,20 +268,26 @@ func _tick_wander(delta: float) -> void:
 	if not _has_goal or global_position.distance_to(_goal) < 0.8:
 		if randf() < 0.35:
 			_pause_timer = randf_range(1.5, 4.0)
-		var angle := randf() * TAU
 		var reach := randf_range(3.0, 8.0)
-		_goal = global_position + Vector3(cos(angle), 0, sin(angle)) * reach
-		if home_building != -1 and home_rect.has_area():
-			_goal.x = clampf(_goal.x, home_rect.position.x + 1.0, home_rect.end.x - 1.0)
-			_goal.z = clampf(_goal.z, home_rect.position.y + 1.0, home_rect.end.y - 1.0)
+		if _director != null and _director.nav != null \
+				and _director.nav.building_at(global_position) != -1:
+			# Indoors: wander between actual walkable cells, room to room.
+			_goal = _director.nav.random_point_near(global_position, reach)
+		else:
+			var angle := randf() * TAU
+			_goal = global_position + Vector3(cos(angle), 0, sin(angle)) * reach
+			if home_building != -1 and home_rect.has_area():
+				_goal.x = clampf(_goal.x, home_rect.position.x + 1.0, home_rect.end.x - 1.0)
+				_goal.z = clampf(_goal.z, home_rect.position.y + 1.0, home_rect.end.y - 1.0)
 		_has_goal = true
-	_step_toward(_goal, float(p("z_speed_wander")))
+		_drop_path()
+	_nav_move(_goal, float(p("z_speed_wander")), delta)
 	anim_name = "Crawl" if VARIANTS[variant % VARIANTS.size()].crawler else "Walk"
 
 
 func _tick_investigate(delta: float) -> void:
 	if _has_goal and global_position.distance_to(_goal) > 1.2:
-		_step_toward(_goal, float(p("z_speed_investigate")))
+		_nav_move(_goal, float(p("z_speed_investigate")), delta)
 		anim_name = "Walk"
 		return
 	_state_timer -= delta
@@ -288,29 +306,58 @@ func _tick_chase(delta: float) -> void:
 	if _chase_vocal_timer <= 0.0:
 		_chase_vocal_timer = 4.0
 		if _director != null:
-			_director.bus.emit_micro(global_position, 30.0, "zombie_shriek")
+			_director.bus.emit_micro(global_position, 30.0, "zombie_shriek", zombie_id)
 	if _lost_timer <= 0.0:
-		state = "search"
-		_goal = _last_seen
-		_has_goal = true
-		_state_timer = 4.0
+		# Sight broke at a corner: search the actual space around the last
+		# seen position, not the position alone.
+		_enter_search(_last_seen)
 		return
 	var target: Vector3 = _director.player_position(_target_peer) if _director != null else _last_seen
-	# Grab attempt at contact range.
-	if _grab_cooldown <= 0.0 and global_position.distance_to(target) < float(p("z_grab_range")) + 0.35:
-		if _director != null and _director.try_grab(self, _target_peer):
-			state = "grabbing"
-			anim_name = "Idle_Attack"
-			return
-		_grab_cooldown = 1.0
-	_step_toward(target, float(p("z_speed_chase")) * VARIANTS[variant % VARIANTS.size()].speed)
+	# Attack resolution (M5): discrete attempts on a cooldown at contact
+	# range, resolved host-side by the director — miss, shove-off, scratch,
+	# laceration, grab, or (only on the grabbed/downed) a bite.
+	_attack_timer -= delta
+	_attack_anim_timer -= delta
+	if _attack_timer <= 0.0 and global_position.distance_to(target) < float(p("z_attack_range")) + 0.35:
+		_attack_timer = randf_range(float(p("z_attack_interval_min")), float(p("z_attack_interval_max")))
+		_attack_anim_timer = 0.6
+		if _director != null:
+			_director.resolve_attack(self, _target_peer)
+			if state != "chase":
+				return   # the attack latched a grab (or the target dropped)
+	if _attack_anim_timer > 0.0:
+		anim_name = "Idle_Attack"
+		_step_toward(target, float(p("z_speed_chase")) * 0.4)
+		return
+	_nav_move(target, float(p("z_speed_chase")) * VARIANTS[variant % VARIANTS.size()].speed, delta)
 	anim_name = "Crawl" if VARIANTS[variant % VARIANTS.size()].crawler else "Run"
+
+
+func _enter_search(center: Vector3) -> void:
+	state = "search"
+	_goal = center
+	_has_goal = true
+	_state_timer = 4.0
+	_drop_path()
+	_search_points.clear()
+	# Two extra sweep points through the surrounding walkable space (rooms
+	# when indoors) — the search moves through the building, door to door.
+	if _director != null and _director.nav != null:
+		for i in 2:
+			var probe: Vector3 = _director.nav.random_point_near(center, 7.0)
+			if Vector2(probe.x - center.x, probe.z - center.z).length() > 1.5:
+				_search_points.append(probe)
 
 
 func _tick_search(delta: float) -> void:
 	if _has_goal and global_position.distance_to(_goal) > 1.2:
-		_step_toward(_goal, float(p("z_speed_chase")) * 0.9)
+		_nav_move(_goal, float(p("z_speed_chase")) * 0.9, delta)
 		anim_name = "Run"
+		return
+	if not _search_points.is_empty():
+		_goal = _search_points.pop_front()
+		_has_goal = true
+		_drop_path()
 		return
 	_state_timer -= delta
 	velocity.x = 0
@@ -323,7 +370,7 @@ func _tick_search(delta: float) -> void:
 		_has_goal = false
 
 
-func _tick_grabbing(_delta: float) -> void:
+func _tick_grabbing(delta: float) -> void:
 	anim_name = "Idle_Attack"
 	if _director == null or grabbed_peer == -1:
 		state = "wander"
@@ -335,6 +382,12 @@ func _tick_grabbing(_delta: float) -> void:
 		# Player broke distance somehow; let the director clean up.
 		_director.release_grab(self)
 		return
+	# A holding zombie keeps attacking — this is where bites come from: only
+	# an attack that lands on the grabbed (or downed) can be one.
+	_attack_timer -= delta
+	if _attack_timer <= 0.0:
+		_attack_timer = randf_range(float(p("z_attack_interval_min")), float(p("z_attack_interval_max")))
+		_director.resolve_attack(self, grabbed_peer)
 	velocity.x = 0
 	velocity.z = 0
 	sync_yaw = atan2(-to_target.x, -to_target.z)
@@ -352,6 +405,58 @@ func _step_toward(target: Vector3, speed: float) -> void:
 	velocity.z = direction.z * speed
 
 
+## Real pathfinding (M5): move toward `target` along the host nav grids —
+## through doorways, around furniture, between rooms. Straight-line steering
+## survives as the contact-range approach and the no-NavService fallback
+## (the M2 house scene). Paths are budgeted per frame; a missed request
+## retries shortly and steers straight in the meantime.
+func _nav_move(target: Vector3, speed: float, delta: float) -> void:
+	_repath_timer -= delta
+	var nav: NavService = _director.nav if _director != null else null
+	var flat := target - global_position
+	flat.y = 0
+	if nav == null or flat.length() < 1.6:
+		_step_toward(target, speed)
+		return
+	var goal_moved: bool = _path_goal == Vector3.INF \
+		or Vector2(_path_goal.x - target.x, _path_goal.z - target.z).length() > 2.5
+	var exhausted: bool = not _nav_direct and _path_i >= _path.size()
+	if _repath_timer <= 0.0 and (goal_moved or exhausted or (_path.is_empty() and not _nav_direct)):
+		_repath_timer = float(p("nav_repath_interval")) + randf() * 0.2
+		if nav.direct_clear(global_position, target):
+			_nav_direct = true
+			_path = PackedVector3Array()
+			_path_goal = target
+		else:
+			var fresh := nav.path(global_position, target)
+			if fresh.is_empty():
+				_repath_timer = 0.15   # budget miss / no route: retry soon
+			else:
+				_path = fresh
+				_path_i = 0
+				_path_goal = target
+				_nav_direct = false
+	if _nav_direct or _path.is_empty():
+		_step_toward(target, speed)
+		return
+	while _path_i < _path.size():
+		var wp := _path[_path_i]
+		if Vector2(wp.x - global_position.x, wp.z - global_position.z).length() < 0.45:
+			_path_i += 1
+			continue
+		_step_toward(Vector3(wp.x, global_position.y, wp.z), speed)
+		return
+	_step_toward(target, speed)
+
+
+func _drop_path() -> void:
+	_path = PackedVector3Array()
+	_path_i = 0
+	_path_goal = Vector3.INF
+	_nav_direct = false
+	_repath_timer = 0.0
+
+
 func _bump_check() -> void:
 	if _bump_timer > 0.0 or get_slide_collision_count() == 0:
 		return
@@ -361,7 +466,7 @@ func _bump_check() -> void:
 			_bump_timer = 1.6
 			if _director != null:
 				var kind := "door_thump" if collider is Interactable and collider.kind == "door" else "bump"
-				_director.bus.emit_micro(global_position, 7.0, kind)
+				_director.bus.emit_micro(global_position, 7.0, kind, zombie_id)
 			# Walking into geometry: pick a new wander goal instead of pushing.
 			if state == "wander":
 				_has_goal = false

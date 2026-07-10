@@ -17,6 +17,7 @@ extends Node
 enum { STATE_NONE, STATE_PROXY, STATE_QUEUED, STATE_BUILDING, STATE_FULL }
 
 signal building_full(building_id: int)
+signal building_dissolved(building_id: int)
 
 var records := {}              # bid -> record dict
 var queue: Array = []          # bids waiting for / undergoing full assembly
@@ -188,6 +189,7 @@ func _dissolve(rec: Dictionary) -> void:
 	rec.plan_result = null
 	rec.doors = {}
 	rec.state = STATE_NONE
+	building_dissolved.emit(rec.id)
 
 
 # ------------------------------------------------------------ build loop

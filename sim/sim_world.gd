@@ -37,6 +37,15 @@ var door_states := {}          # building_id -> {door_index: open} — only door
 var initial_zombies := 0.0     # fixed at worldgen; the conservation baseline for the dead
 var zombies_killed := 0        # permanent decrements, each with an event-log row
 
+# Milestone 5: the body. Conditions are per-player wound state; infection
+# states are HOST-ONLY TRUTH (never replicated, not even to the bitten
+# player); the consumption ledger is the only door items leave the world by.
+var player_conditions := {}    # player_id -> [ {id, location, condition, severity, tick_applied, treated} ]
+var infection_states := {}     # player_id -> {established, stage, bite_tick, bite_location, stage_tick}
+var next_condition_id := 1
+var pending_consumption: Array = []   # ledger rows not yet flushed
+var consumption_seq := 0       # total ledger rows ever (db rows + pending)
+
 var pending_log: Array = []    # event rows not yet flushed: {tick, event_type, message, data}
 var log_seq := 0               # total events ever logged (db rows + pending)
 
@@ -63,6 +72,7 @@ func advance_tick() -> void:
 	if current_tick % TICKS_PER_DAY == 0:
 		days_since_outbreak += 1
 		_raids.daily_needs_update(self)
+		BodySystem.daily_tick(self)
 		log_event("day", "Day %d begins." % days_since_outbreak)
 
 
@@ -97,7 +107,8 @@ func log_event(event_type: String, message: String, data := {}) -> void:
 
 ## The only way items ever change hands. Moves up to `qty` of `item_id` from
 ## one inventory dict to another and returns the amount actually moved.
-## Items are never created or destroyed anywhere in the sim.
+## Since Milestone 5 items CAN leave the world — but only through
+## consume_item and its append-only ledger, never silently.
 func transfer_item(from_inv: Dictionary, to_inv: Dictionary, item_id: int, qty: int) -> int:
 	var available: int = from_inv.get(item_id, 0)
 	var moved: int = mini(qty, available)
@@ -109,6 +120,38 @@ func transfer_item(from_inv: Dictionary, to_inv: Dictionary, item_id: int, qty: 
 		from_inv[item_id] = available - moved
 	to_inv[item_id] = to_inv.get(item_id, 0) + moved
 	return moved
+
+
+## The evolved conservation identity (Milestone 5):
+##   containers + groups + players + logged consumption == generation, exact.
+## Every consumed item writes a ledger row in the same call that removes it;
+## there is no other way for a quantity to leave an inventory except transfer.
+func consume_item(owner: String, inv: Dictionary, item_id: int, qty: int, reason: String) -> int:
+	var available: int = inv.get(item_id, 0)
+	var used: int = mini(qty, available)
+	if used <= 0:
+		return 0
+	if available - used == 0:
+		inv.erase(item_id)
+	else:
+		inv[item_id] = available - used
+	consumption_seq += 1
+	pending_consumption.append({ "seq": consumption_seq, "tick": current_tick,
+		"owner": owner, "item_id": item_id, "quantity": used, "reason": reason })
+	return used
+
+
+func item_id_by_name(item_name: String) -> int:
+	for item_id in items:
+		if items[item_id].name == item_name:
+			return item_id
+	return -1
+
+
+func conditions_for(player_id: int) -> Array:
+	if not player_conditions.has(player_id):
+		player_conditions[player_id] = []
+	return player_conditions[player_id]
 
 
 func inventory_weight(inv: Dictionary) -> float:
@@ -251,6 +294,25 @@ func load_from_db(p_db_path: String) -> bool:
 			door_states[bid] = {}
 		door_states[bid][int(row.door_index)] = int(row.open) == 1
 
+	# Milestone 5 tables; pre-M5 worlds get them created in place.
+	db.exec("CREATE TABLE IF NOT EXISTS player_conditions (id INTEGER PRIMARY KEY, player_id INTEGER NOT NULL, location TEXT NOT NULL, condition TEXT NOT NULL, severity INTEGER NOT NULL DEFAULT 1, tick_applied INTEGER NOT NULL, treated INTEGER NOT NULL DEFAULT 0)")
+	db.exec("CREATE TABLE IF NOT EXISTS infection_state (player_id INTEGER PRIMARY KEY, established INTEGER NOT NULL, stage INTEGER NOT NULL DEFAULT 0, bite_tick INTEGER NOT NULL, bite_location TEXT NOT NULL, stage_tick INTEGER NOT NULL)")
+	db.exec("CREATE TABLE IF NOT EXISTS consumption_log (id INTEGER PRIMARY KEY, tick INTEGER NOT NULL, owner TEXT NOT NULL, item_id INTEGER NOT NULL, quantity INTEGER NOT NULL, reason TEXT NOT NULL)")
+	player_conditions.clear()
+	for row in db.rows("SELECT * FROM player_conditions ORDER BY id"):
+		conditions_for(int(row.player_id)).append({ "id": int(row.id), "player_id": int(row.player_id),
+			"location": row.location, "condition": row.condition, "severity": int(row.severity),
+			"tick_applied": int(row.tick_applied), "treated": int(row.treated) == 1 })
+	next_condition_id = int(db.scalar("SELECT COALESCE(MAX(id), 0) FROM player_conditions", [], 0)) + 1
+	infection_states.clear()
+	for row in db.rows("SELECT * FROM infection_state ORDER BY player_id"):
+		infection_states[int(row.player_id)] = { "player_id": int(row.player_id),
+			"established": int(row.established) == 1, "stage": int(row.stage),
+			"bite_tick": int(row.bite_tick), "bite_location": row.bite_location,
+			"stage_tick": int(row.stage_tick) }
+	consumption_seq = int(db.scalar("SELECT COUNT(*) FROM consumption_log", [], 0))
+	pending_consumption.clear()
+
 	log_seq = int(db.scalar("SELECT COUNT(*) FROM event_log", [], 0))
 	pending_log.clear()
 	db.close()
@@ -317,6 +379,25 @@ func flush_to_db() -> bool:
 			db.exec("INSERT INTO door_states (building_id, door_index, open) VALUES (?, ?, ?)",
 				[building_id, door_index, 1 if door_states[building_id][door_index] else 0])
 
+	db.exec("DELETE FROM player_conditions")
+	for player_id in player_conditions:
+		for row in player_conditions[player_id]:
+			db.exec("INSERT INTO player_conditions (id, player_id, location, condition, severity, tick_applied, treated) VALUES (?, ?, ?, ?, ?, ?, ?)",
+				[row.id, player_id, row.location, row.condition, row.severity,
+				row.tick_applied, 1 if row.treated else 0])
+
+	db.exec("DELETE FROM infection_state")
+	for player_id in infection_states:
+		var inf: Dictionary = infection_states[player_id]
+		db.exec("INSERT INTO infection_state (player_id, established, stage, bite_tick, bite_location, stage_tick) VALUES (?, ?, ?, ?, ?, ?)",
+			[player_id, 1 if inf.established else 0, inf.stage, inf.bite_tick,
+			inf.bite_location, inf.stage_tick])
+
+	for entry in pending_consumption:
+		db.exec("INSERT INTO consumption_log (id, tick, owner, item_id, quantity, reason) VALUES (?, ?, ?, ?, ?, ?)",
+			[entry.seq, entry.tick, entry.owner, entry.item_id, entry.quantity, entry.reason])
+	pending_consumption.clear()
+
 	for entry in pending_log:
 		db.exec("INSERT INTO event_log (id, tick, event_type, message, data) VALUES (?, ?, ?, ?, ?)",
 			[entry.seq, entry.tick, entry.event_type, entry.message, entry.data])
@@ -367,10 +448,17 @@ func snapshot() -> Dictionary:
 	for ev in noise_events:
 		noise_list.append([snappedf(ev.x, 0.1), snappedf(ev.y, 0.1), snappedf(ev.magnitude, 0.1), current_tick - ev.tick_created])
 
+	# SECRECY LAW: body and infection rows are host-only forensics. They must
+	# never ride the replicated log tail — a bitten player's own client would
+	# otherwise read its establishment roll straight off the wire.
 	var log_tail := []
-	var start: int = maxi(0, pending_log.size() - 6)
+	var start: int = maxi(0, pending_log.size() - 12)
 	for i in range(start, pending_log.size()):
+		if pending_log[i].event_type == "body" or pending_log[i].event_type == "infection":
+			continue
 		log_tail.append([pending_log[i].seq, pending_log[i].message])
+		if log_tail.size() >= 6:
+			break
 
 	var ambient := 0.0
 	for region_id in regions:

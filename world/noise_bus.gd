@@ -22,8 +22,10 @@ var _footstep_state := {}       # peer -> {last_pos, step_timer, sprint_sim_time
 var _ping_timer := 0.0
 
 
-func emit_micro(pos: Vector3, radius: float, kind: String) -> void:
-	noises.append({ "pos": pos, "radius": radius, "kind": kind,
+## `src` tags the emitting zombie (id) so a body never investigates its own
+## bumps/shuffles; player-caused noises keep the default -1 (audible to all).
+func emit_micro(pos: Vector3, radius: float, kind: String, src := -1) -> void:
+	noises.append({ "pos": pos, "radius": radius, "kind": kind, "src": src,
 		"stamp": Time.get_ticks_msec() / 1000.0 })
 
 
@@ -37,11 +39,14 @@ func emit_loud(pos: Vector3, micro_radius: float, kind: String, sim_magnitude: f
 			[kind.capitalize(), player_id, pos.x, pos.z, sim_magnitude])
 
 
-## Loudest micro-noise audible from `pos`, or empty dict.
-func loudest_audible(pos: Vector3) -> Dictionary:
+## Loudest micro-noise audible from `pos`, or empty dict. `exclude_src`
+## filters the listener's own emissions.
+func loudest_audible(pos: Vector3, exclude_src := -2) -> Dictionary:
 	var best := {}
 	var best_strength := 0.0
 	for noise in noises:
+		if int(noise.get("src", -1)) == exclude_src:
+			continue
 		var dist: float = pos.distance_to(noise.pos)
 		if dist < noise.radius:
 			var strength: float = (1.0 - dist / noise.radius) * noise.radius
