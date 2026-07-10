@@ -1,0 +1,7 @@
+[gd_resource type="StandardMaterial3D" format=3]
+
+[resource]
+resource_name = "mat_fabric_base"
+albedo_color = Color(0.42, 0.39, 0.34, 1)
+roughness = 0.96
+

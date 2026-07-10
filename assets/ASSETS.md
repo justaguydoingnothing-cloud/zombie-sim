@@ -96,3 +96,4 @@ the models.
 | kenney_survival/box-open.glb | https://kenney.nl/assets/survival-kit | Kenney | CC0 |
 | kenney_survival/chest.glb | https://kenney.nl/assets/survival-kit | Kenney | CC0 |
 | kenney_survival/resource-planks.glb | https://kenney.nl/assets/survival-kit | Kenney | CC0 |
+| decals/urban_decay_atlas_v001.png | original - this project | Codex | project original |

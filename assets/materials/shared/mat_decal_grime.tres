@@ -1,0 +1,8 @@
+[gd_resource type="StandardMaterial3D" format=3]
+
+[resource]
+resource_name = "mat_decal_grime"
+albedo_color = Color(0.18, 0.17, 0.14, 0.72)
+transparency = 1
+roughness = 1.0
+
