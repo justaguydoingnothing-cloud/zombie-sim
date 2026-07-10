@@ -129,6 +129,16 @@ remains fenced until a deliberate design-channel decision scopes the
 systems work (vertical cells, stairs, multi-level nav, streaming, floor
 plans, persistence, planner support).
 
+COMMISSIONED (2026-07-10): SHELL BUILDINGS — the sanctioned use of
+whole-building exterior models. Non-enterable building types (gunshop
+today; background/dressing structures later) may take a registered
+exterior shell model instead of the grey proxy box. Shells are dressing:
+no interiors, no containers, no doors, no nav — they render and collide
+as a silhouette, nothing more. Pipeline lane supplies probed, registered,
+grid-scaled shells (footprint must fit the type's worldgen separation);
+the systems hook (a shell-model option on the proxy/unsupported path)
+lands with the M7 window. Enterable buildings remain modular-only.
+
 ---
 
 ## DIRECTION (not yet law): palette and visual identity
