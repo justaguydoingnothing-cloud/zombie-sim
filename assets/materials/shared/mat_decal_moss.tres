@@ -1,0 +1,8 @@
+[gd_resource type="StandardMaterial3D" format=3]
+
+[resource]
+resource_name = "mat_decal_moss"
+albedo_color = Color(0.20, 0.31, 0.18, 0.75)
+transparency = 1
+roughness = 1.0
+

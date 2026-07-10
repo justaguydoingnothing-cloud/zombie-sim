@@ -1,0 +1,8 @@
+[gd_resource type="StandardMaterial3D" format=3]
+
+[resource]
+resource_name = "mat_decal_wear"
+albedo_color = Color(0.72, 0.68, 0.56, 0.62)
+transparency = 1
+roughness = 1.0
+

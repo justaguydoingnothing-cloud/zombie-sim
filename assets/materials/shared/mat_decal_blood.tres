@@ -1,0 +1,8 @@
+[gd_resource type="StandardMaterial3D" format=3]
+
+[resource]
+resource_name = "mat_decal_blood"
+albedo_color = Color(0.36, 0.03, 0.02, 0.82)
+transparency = 1
+roughness = 0.68
+
