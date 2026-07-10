@@ -657,3 +657,27 @@ distinguishes reasons -- "meal" sits next to "treatment" and "gunshot").
 Group consumption uses the same call with `group:N` owners. Sleep and
 temperature will want the day/night and interior flags the sight model
 already reads; morale will want the event log it already writes.
+
+# Milestone 5.5: Governance
+
+A second implementer joined the project: an OpenAI Codex instance working
+the pipeline lanes (asset pipeline, Blender automation, shaders/VFX, editor
+tooling, data content under the existing validators). It never touches
+simulation or networking code.
+
+Two law documents were created to formalize rules that already governed
+the work: **/AGENTS.md** (the implementer contract — chain of authority,
+directory ownership, the universal rules: probe-then-register for every
+asset, CC0/CC-BY only, branch-and-producer-merges, no merge with a red
+regression battery) and **docs/ART.md** (the art and pipeline contract —
+THE GRID LAW and module conventions extracted from this journal into one
+working document, plus DIRECTION/PLACEHOLDER sections that become law only
+after producer review).
+
+Directory ownership: /sim, /net, and systems code under /scenes are the
+systems implementer's (Claude Code) exclusively; /assets, shaders, new
+non-sim tools, and data content are the pipeline implementer's; anything
+unlisted defaults to systems; cross-boundary needs are REPORTED, not
+implemented. Design authority remains with the design channel — this
+journal records decisions, implementers execute them, and an apparent
+error in a law document is reported, never patched or worked around.
