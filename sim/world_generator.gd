@@ -24,6 +24,9 @@ static func generate(db_path: String, seed_value: int, params: Dictionary) -> bo
 	rng.seed = seed_value
 
 	var catalog: Array = _load_json("res://data/item_catalog.json")
+	var catalog_categories := {}
+	for item in catalog:
+		catalog_categories[item.name] = item.category
 	var center: Vector2 = Vector2(params.world.center[0], params.world.center[1])
 
 	db.begin()
@@ -32,8 +35,9 @@ static func generate(db_path: String, seed_value: int, params: Dictionary) -> bo
 	var item_id_by_name := {}
 	var next_item_id := 1
 	for item in catalog:
-		db.exec("INSERT INTO item_catalog (id, name, category, weight, spoils) VALUES (?, ?, ?, ?, ?)",
-			[next_item_id, item.name, item.category, item.weight, int(item.spoils)])
+		db.exec("INSERT INTO item_catalog (id, name, category, weight, spoils, perish_days) VALUES (?, ?, ?, ?, ?, ?)",
+			[next_item_id, item.name, item.category, item.weight, int(item.spoils),
+			int(item.get("perish_days", 0))])
 		item_id_by_name[item.name] = next_item_id
 		next_item_id += 1
 
@@ -53,9 +57,17 @@ static func generate(db_path: String, seed_value: int, params: Dictionary) -> bo
 		next_region_id += 1
 	regions.append({ "id": next_region_id, "name": "Outskirts", "kind": "rural",
 		"center": center, "radius": rp.rural.outer, "density": rp.rural.zombie_density })
+	# M6: the grid dies region by region on a seeded schedule; commercial gets
+	# a small grace (substations get attention while anyone's still trying).
 	for region in regions:
-		db.exec("INSERT INTO regions (id, name, kind, center_x, center_y, radius, zombie_density) VALUES (?, ?, ?, ?, ?, ?, ?)",
-			[region.id, region.name, region.kind, region.center.x, region.center.y, region.radius, region.density])
+		var fail_day: int = rng.randi_range(int(params.tuning.power_fail_day_min),
+			int(params.tuning.power_fail_day_max))
+		if region.kind == "commercial":
+			fail_day = mini(fail_day + 4, int(params.tuning.power_fail_day_max))
+		region["power_fail_day"] = fail_day
+		db.exec("INSERT INTO regions (id, name, kind, center_x, center_y, radius, zombie_density, power_fail_day) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+			[region.id, region.name, region.kind, region.center.x, region.center.y, region.radius,
+			region.density, fail_day])
 
 	# --- buildings ---
 	var buildings := []  # {id, type, pos, region_id}
@@ -121,6 +133,7 @@ static func generate(db_path: String, seed_value: int, params: Dictionary) -> bo
 		db.exec("INSERT INTO buildings (id, type, x, y, region_id, initial_stock) VALUES (?, ?, ?, ?, ?, 0)",
 			[building.id, building.type, building.pos.x, building.pos.y, building.region_id])
 		var initial_stock := 0
+		var food_scale: float = float(params.tuning.get("food_seed_scale", 1.0))
 		for container_def in loot_tables[building.type]:
 			var count: int = rng.randi_range(int(container_def.count[0]), int(container_def.count[1]))
 			for c in count:
@@ -129,6 +142,11 @@ static func generate(db_path: String, seed_value: int, params: Dictionary) -> bo
 				for roll in container_def.rolls:
 					if rng.randf() < float(roll[1]):
 						var qty: int = rng.randi_range(int(roll[2]), int(roll[3]))
+						# M6: groups genuinely eat now — food seeding scales up
+						# from the M1 hoarding-scarcity levels to attrition
+						# levels (tuned via 30-day story runs, see DESIGN.md).
+						if catalog_categories.get(roll[0], "") == "food":
+							qty = int(round(qty * food_scale))
 						if qty > 0:
 							db.exec("INSERT INTO container_items (container_id, item_id, quantity) VALUES (?, ?, ?)",
 								[next_container_id, item_id_by_name[roll[0]], qty])
@@ -167,8 +185,10 @@ static func generate(db_path: String, seed_value: int, params: Dictionary) -> bo
 	var initial_zombies := 0.0
 	for region in regions:
 		initial_zombies += float(region.density)
-	db.exec("INSERT INTO world_state (id, current_tick, world_seed, days_since_outbreak, ingame_datetime, rng_state, next_noise_id, next_horde_id, initial_zombies, zombies_killed) VALUES (1, 0, ?, 0, 'Day 0 06:00', ?, 1, 1, ?, 0)",
-		[seed_value, rng.state, initial_zombies])
+	var water_fail_day: int = rng.randi_range(int(params.tuning.water_fail_day_min),
+		int(params.tuning.water_fail_day_max))
+	db.exec("INSERT INTO world_state (id, current_tick, world_seed, days_since_outbreak, ingame_datetime, rng_state, next_noise_id, next_horde_id, initial_zombies, zombies_killed, water_fail_day) VALUES (1, 0, ?, 0, 'Day 0 06:00', ?, 1, 1, ?, 0, ?)",
+		[seed_value, rng.state, initial_zombies, water_fail_day])
 
 	db.commit()
 	db.close()

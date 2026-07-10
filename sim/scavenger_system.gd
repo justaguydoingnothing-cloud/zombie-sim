@@ -162,7 +162,7 @@ func _desire_profile(world: SimWorld, g: Dictionary) -> Dictionary:
 			"open": g.aggression >= 0.35 or hoarder,
 		},
 	}
-	for category in ["fuel", "tool", "comfort"]:
+	for category in ["fuel", "tool", "comfort", "clothing"]:
 		profile[category] = { "weight": float(cv[category]) * 0.5 * hoard, "open": hoarder }
 	return profile
 

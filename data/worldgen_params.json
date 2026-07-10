@@ -27,8 +27,13 @@
 		"house": [
 			{ "type": "pantry", "count": [1, 1], "rolls": [
 				["canned_food", 0.5, 1, 1], ["dried_meat", 0.2, 1, 1],
+				["dried_beans", 0.4, 1, 2],
 				["water_bottle", 0.4, 1, 1], ["fresh_produce", 0.25, 1, 1],
+				["empty_bottle", 0.3, 1, 2],
 				["whiskey", 0.2, 1, 2], ["playing_cards", 0.15, 1, 1] ] },
+			{ "type": "fridge", "count": [1, 1], "rolls": [
+				["fresh_produce", 0.85, 1, 3], ["water_bottle", 0.35, 1, 2],
+				["canned_food", 0.2, 1, 1] ] },
 			{ "type": "bathroom_cabinet", "count": [1, 1], "rolls": [
 				["bandages", 0.6, 1, 3], ["painkillers", 0.5, 1, 2],
 				["antibiotics", 0.12, 1, 1], ["disinfectant", 0.3, 1, 1],
@@ -36,6 +41,9 @@
 			{ "type": "garage", "count": [0, 1], "rolls": [
 				["hammer", 0.3, 1, 1], ["crowbar", 0.2, 1, 1],
 				["machete", 0.12, 1, 1], ["pistol", 0.03, 1, 1],
+				["coat", 0.2, 1, 1], ["bedroll", 0.15, 1, 1],
+				["book", 0.15, 1, 1], ["toy_bear", 0.1, 1, 1],
+				["photograph", 0.15, 1, 1],
 				["duct_tape", 0.4, 1, 2], ["gasoline", 0.3, 1, 2],
 				["batteries", 0.4, 1, 3], ["flashlight", 0.25, 1, 1],
 				["pistol_ammo", 0.08, 6, 20] ] }
@@ -43,7 +51,11 @@
 		"supermarket": [
 			{ "type": "shelf", "count": [6, 9], "rolls": [
 				["canned_food", 0.9, 1, 4], ["water_bottle", 0.8, 1, 3],
-				["dried_meat", 0.4, 1, 1], ["fresh_produce", 0.6, 1, 2],
+				["dried_meat", 0.4, 1, 1], ["dried_beans", 0.7, 2, 5],
+				["fresh_produce", 0.6, 1, 2],
+				["coat", 0.2, 1, 2], ["book", 0.25, 1, 2],
+				["toy_bear", 0.15, 1, 1], ["bedroll", 0.12, 1, 1],
+				["empty_bottle", 0.4, 1, 3],
 				["cigarettes", 0.5, 2, 8], ["batteries", 0.4, 2, 6],
 				["playing_cards", 0.2, 1, 2], ["duct_tape", 0.3, 1, 3] ] }
 		],
@@ -94,7 +106,7 @@
 		"day_end_minutes": 1320,
 		"dist_score_scale": 420.0,
 		"min_trip_value": 2.5,
-		"category_value": { "food": 1.0, "medical": 1.2, "ammo": 0.15, "fuel": 0.8, "tool": 0.5, "comfort": 0.3, "weapon": 0.5 },
+		"category_value": { "food": 1.0, "medical": 1.2, "ammo": 0.15, "fuel": 0.8, "tool": 0.5, "comfort": 0.3, "weapon": 0.5, "clothing": 0.35 },
 		"desperation_fail_bump": 0.05,
 		"desperation_daily_low": 0.09,
 		"desperation_daily_relief": 0.06,
@@ -162,7 +174,6 @@
 		"sprint_noise_interval": 3.0,
 		"interact_range_check": 22.0,
 		"night_sight_factor": 0.6,
-		"interior_sight_factor": 0.7,
 		"crouch_profile": 0.4,
 		"sprint_profile": 1.5,
 		"ai_frame_budget_ms": 2.0,
@@ -227,6 +238,61 @@
 		"pistol_reload_time": 2.2,
 		"pistol_range": 60.0,
 		"pistol_noise_micro": 140.0,
-		"pistol_noise_sim": 150.0
+		"pistol_noise_sim": 150.0,
+
+		"need_hunger_full_min": 55.0,
+		"need_thirst_full_min": 32.0,
+		"need_sleep_full_min": 160.0,
+		"need_hunger_weak_at": 0.8,
+		"need_hunger_sev2_at": 0.95,
+		"need_thirst_dehydrated_at": 0.75,
+		"need_thirst_sev2_at": 0.95,
+		"need_sleep_effects_from": 0.55,
+		"need_sleep_penalty_1_at": 0.7,
+		"need_sleep_penalty_2_at": 0.9,
+		"need_exertion_factor": 1.6,
+		"need_trauma_sleep_factor": 1.5,
+		"food_restore": { "canned_food": 0.5, "mre": 0.7, "fresh_produce": 0.45,
+			"dried_meat": 0.4, "dried_beans": 0.5, "spoiled_food": 0.35 },
+		"drink_restore": 0.6,
+		"spoiled_sickness_chance": 0.45,
+		"gut_sickness_cure_chance": 0.5,
+
+		"warmth_night_drain": 0.85,
+		"warmth_day_drain_factor": 0.15,
+		"warmth_coat_factor": 0.45,
+		"warmth_recover_ticks": 25.0,
+		"hypothermia_at": 0.25,
+		"trauma_cold_per_sec": 0.6,
+
+		"morale_dark_per_min": 0.02,
+		"morale_isolation_per_min": 0.012,
+		"morale_company_per_min": 0.01,
+		"morale_pain_per_min_per_sev": 0.004,
+		"morale_kill_hit": 0.05,
+		"morale_witness_down_hit": 0.1,
+		"morale_meal_hot": 0.15,
+		"morale_meal_cold": 0.05,
+		"morale_monotony_factor": 0.4,
+		"morale_comfort_consume": 0.12,
+		"morale_carried_comfort_floor": 0.35,
+		"morale_safe_sleep": 0.2,
+		"morale_penalty_1_at": 0.35,
+		"morale_penalty_2_at": 0.15,
+
+		"sleep_restore_min": 12.0,
+		"atk_mod_sleeping": 6,
+		"sleeping_profile": 0.3,
+
+		"food_seed_scale": 2.8,
+		"starvation_days_to_attrition": 5,
+		"desperation_meal_fail": 0.08,
+
+		"power_fail_day_min": 4,
+		"power_fail_day_max": 18,
+		"water_fail_day_min": 16,
+		"water_fail_day_max": 26,
+		"interior_lit_factor": 0.85,
+		"interior_dark_factor": 0.45
 	}
 }

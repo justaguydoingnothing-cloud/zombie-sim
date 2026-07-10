@@ -163,9 +163,17 @@ func _process(_delta: float) -> void:
 		_pings = _pings.filter(func(ping): return now - ping.stamp < 1.1)
 		_hearing.queue_redraw()
 	# Body overlay: trauma narrows and drains the world, bleeding creeps in
-	# at the edges, the heartbeat is the vignette's pulse.
+	# at the edges, the heartbeat is the vignette's pulse. Sleep (M6) pulls
+	# the world almost entirely away — you are trusting the dark.
 	var fx: Dictionary = _player.body_fx
 	var trauma := float(fx.get("trauma", 0.0))
+	if _player.is_sleeping:
+		var breath := sin(Time.get_ticks_msec() / 1000.0 * 0.9) * 0.03
+		_overlay_mat.set_shader_parameter("vignette", 0.93 + breath)
+		_overlay_mat.set_shader_parameter("desat", 0.85)
+		_overlay_mat.set_shader_parameter("blood", 0.0)
+		_overlay_mat.set_shader_parameter("pulse", 0.0)
+		return
 	_overlay_mat.set_shader_parameter("vignette", clampf(trauma * 0.85, 0.0, 0.8))
 	_overlay_mat.set_shader_parameter("desat", clampf(trauma * 0.7, 0.0, 0.65))
 	_overlay_mat.set_shader_parameter("blood", clampf(float(fx.get("bleeding", 0)) * 0.28, 0.0, 0.7))

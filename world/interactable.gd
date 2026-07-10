@@ -6,7 +6,7 @@ extends StaticBody3D
 ## The interaction raycast finds these; all state changes go through Net
 ## (host-validated), never directly from here.
 
-var kind := ""          # "container" | "door"
+var kind := ""          # "container" | "door" | "bed" | "tap" (M6)
 var target_id := -1     # container_id, or door index within the building
 var building_id := -1   # doors are keyed (building_id, door_index) since M3
 var label := ""         # "pantry", "bathroom cabinet", "front door", ...
@@ -21,6 +21,10 @@ func prompt() -> String:
 			return "Open %s" % label
 		"door":
 			return ("Close %s" % label) if is_open else ("Open %s" % label)
+		"bed":
+			return "Rest (hold)"
+		"tap":
+			return "Fill bottle"
 	return "Use"
 
 

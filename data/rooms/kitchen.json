@@ -1,17 +1,107 @@
 {
-	"id": "kitchen",
-	"size": [3, 2],
-	"windows": ["n", "w", "e"],
-	"slots": [
-		{ "model": "kitchenFridge", "pos": [0.55, 0.35], "rot": 0, "p": 1.0 },
-		{ "model": "kitchenCabinetDrawer", "pos": [1.35, 0.30], "rot": 0, "p": 1.0, "role": "pantry" },
-		{ "model": "kitchenCabinet", "pos": [2.20, 0.30], "rot": 0, "p": 1.0 },
-		{ "model": "kitchenSink", "pos": [3.05, 0.30], "rot": 0, "p": 1.0 },
-		{ "model": "kitchenStove", "pos": [3.90, 0.30], "rot": 0, "p": 1.0 },
-		{ "model": "kitchenCabinetUpper", "pos": [2.20, 0.25], "y": 1.55, "rot": 0, "p": 0.9 },
-		{ "model": "table", "pos": [3.20, 2.70], "rot": 90, "p": 0.9 },
-		{ "model": "chair", "pos": [2.55, 2.70], "rot": 90, "p": 0.8 },
-		{ "model": "chair", "pos": [3.85, 2.70], "rot": 270, "p": 0.7 },
-		{ "model": "trashcan", "pos": [5.45, 0.55], "rot": 0, "p": 0.7 }
-	]
+ "id": "kitchen",
+ "size": [
+  3,
+  2
+ ],
+ "windows": [
+  "n",
+  "w",
+  "e"
+ ],
+ "slots": [
+  {
+   "model": "kitchenFridge",
+   "pos": [
+    0.55,
+    0.35
+   ],
+   "rot": 0,
+   "p": 1.0,
+   "role": "fridge"
+  },
+  {
+   "model": "kitchenCabinetDrawer",
+   "pos": [
+    1.35,
+    0.3
+   ],
+   "rot": 0,
+   "p": 1.0,
+   "role": "pantry"
+  },
+  {
+   "model": "kitchenCabinet",
+   "pos": [
+    2.2,
+    0.3
+   ],
+   "rot": 0,
+   "p": 1.0
+  },
+  {
+   "model": "kitchenSink",
+   "pos": [
+    3.05,
+    0.3
+   ],
+   "rot": 0,
+   "p": 1.0
+  },
+  {
+   "model": "kitchenStove",
+   "pos": [
+    3.9,
+    0.3
+   ],
+   "rot": 0,
+   "p": 1.0
+  },
+  {
+   "model": "kitchenCabinetUpper",
+   "pos": [
+    2.2,
+    0.25
+   ],
+   "y": 1.55,
+   "rot": 0,
+   "p": 0.9
+  },
+  {
+   "model": "table",
+   "pos": [
+    3.2,
+    2.7
+   ],
+   "rot": 90,
+   "p": 0.9
+  },
+  {
+   "model": "chair",
+   "pos": [
+    2.55,
+    2.7
+   ],
+   "rot": 90,
+   "p": 0.8
+  },
+  {
+   "model": "chair",
+   "pos": [
+    3.85,
+    2.7
+   ],
+   "rot": 270,
+   "p": 0.7
+  },
+  {
+   "model": "trashcan",
+   "pos": [
+    5.45,
+    0.55
+   ],
+   "rot": 0,
+   "p": 0.7
+  }
+ ]
 }

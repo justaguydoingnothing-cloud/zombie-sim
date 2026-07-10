@@ -19,7 +19,12 @@ CREATE TABLE world_state (
     -- Milestone 4: conservation extends to the dead. At any instant:
     -- ambient + hordes + drifters + embodied == initial_zombies - zombies_killed.
     initial_zombies     REAL    NOT NULL DEFAULT 0,
-    zombies_killed      INTEGER NOT NULL DEFAULT 0
+    zombies_killed      INTEGER NOT NULL DEFAULT 0,
+    -- Milestone 6: the infrastructure decay timeline. Municipal water stops
+    -- townwide on this day (seeded at worldgen); per-region power failure
+    -- days live on the regions table. Powered/water-on are pure functions of
+    -- days_since_outbreak vs these values — no extra mutable state.
+    water_fail_day      INTEGER NOT NULL DEFAULT 21
 );
 
 CREATE TABLE regions (
@@ -29,7 +34,8 @@ CREATE TABLE regions (
     center_x       REAL NOT NULL,
     center_y       REAL NOT NULL,
     radius         REAL NOT NULL,
-    zombie_density REAL NOT NULL DEFAULT 0     -- ambient zombies, a continuous quantity
+    zombie_density REAL NOT NULL DEFAULT 0,    -- ambient zombies, a continuous quantity
+    power_fail_day INTEGER NOT NULL DEFAULT 10 -- M6: grid fails region by region (seeded)
 );
 
 CREATE TABLE buildings (
@@ -48,11 +54,15 @@ CREATE TABLE containers (
 );
 
 CREATE TABLE item_catalog (
-    id       INTEGER PRIMARY KEY,
-    name     TEXT NOT NULL UNIQUE,
-    category TEXT NOT NULL,                    -- food | medical | ammo | fuel | tool | comfort
-    weight   REAL NOT NULL,
-    spoils   INTEGER NOT NULL DEFAULT 0
+    id          INTEGER PRIMARY KEY,
+    name        TEXT NOT NULL UNIQUE,
+    category    TEXT NOT NULL,                 -- food | medical | ammo | fuel | tool | comfort | weapon | clothing
+    weight      REAL NOT NULL,
+    spoils      INTEGER NOT NULL DEFAULT 0,
+    -- M6: perishability clock in sim days (0 = effectively never). Perishable
+    -- stacks outside powered refrigeration convert to the spoiled variant on
+    -- a daily hidden roll with expected lifetime = perish_days.
+    perish_days INTEGER NOT NULL DEFAULT 0
 );
 
 -- The finite loot pool. Total contents at generation time are the entire
@@ -174,14 +184,34 @@ CREATE TABLE IF NOT EXISTS infection_state (
     stage_tick    INTEGER NOT NULL              -- tick of the last stage change
 );
 
--- Consumption ledger (Milestone 5). Items may now leave the world — but only
--- through this append-only log, so conservation stays exact:
---   containers + groups + players + logged consumption == generation.
+-- Consumption ledger (Milestone 5; extended M6). Items may leave the world
+-- (or convert, or flow in from municipal taps) only through this append-only
+-- log, so conservation stays exact. Outflow reasons: treatment, gunshot,
+-- meal, drink, comfort, spoiled. Inflow reasons (negative-direction rows,
+-- suffix "_yield"): spoiled_yield (spoiled variant appears), drink_yield
+-- (empty bottle back), tap_fill (municipal water while it lasts). Identity:
+--   worldgen + inflows == held + outflows, per item, exact.
 CREATE TABLE IF NOT EXISTS consumption_log (
     id       INTEGER PRIMARY KEY,
     tick     INTEGER NOT NULL,
-    owner    TEXT    NOT NULL,                  -- 'player:N' or 'group:N'
+    owner    TEXT    NOT NULL,                  -- 'player:N' | 'group:N' | 'world'
     item_id  INTEGER NOT NULL REFERENCES item_catalog(id),
     quantity INTEGER NOT NULL,
-    reason   TEXT    NOT NULL                   -- 'treatment' | 'gunshot' | ...
+    reason   TEXT    NOT NULL
+);
+
+-- Player needs (Milestone 6). Host-only body state like conditions: values
+-- 0..1 (deficits grow toward 1 for hunger/thirst/sleep; warmth and morale
+-- are reserves falling toward 0). Progressed by advance_tick on the
+-- two-rate model: world phenomena follow sim time, body phenomena follow
+-- tuned play-time (see DESIGN.md M6). Never replicated — surfaced only
+-- through the five diegetic channels.
+CREATE TABLE IF NOT EXISTS player_needs (
+    player_id  INTEGER PRIMARY KEY,
+    hunger     REAL NOT NULL DEFAULT 0,
+    thirst     REAL NOT NULL DEFAULT 0,
+    sleep      REAL NOT NULL DEFAULT 0,
+    warmth     REAL NOT NULL DEFAULT 1,
+    morale     REAL NOT NULL DEFAULT 0.7,
+    last_meals TEXT NOT NULL DEFAULT ''         -- ring of recent meal item ids (diet monotony)
 );

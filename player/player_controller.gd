@@ -28,6 +28,7 @@ const MOUSE_SENSITIVITY := 0.0022
 var is_sprinting := false
 var is_crouching := false
 var is_downed := false      # replicated; remote players see it and can revive
+var is_sleeping := false    # replicated (M6); the body lies down openly
 var sync_pitch := 0.0       # replicated so remote heads tilt
 
 # Milestone 4 placeholder-tier states (no health values anywhere — see DESIGN).
@@ -51,6 +52,8 @@ var _pistol_viewmodel: Node3D
 var _treat_hold := 0.0
 var _examine_hold := 0.0
 var _amputate_hold := 0.0
+var _rest_hold := 0.0
+var _shiver_phase := 0.0
 var _sway_phase := 0.0
 var _limp_phase := 0.0
 var _stumble_visual := 0.0
@@ -120,7 +123,7 @@ func _init() -> void:
 	_sync = MultiplayerSynchronizer.new()
 	_sync.name = "Sync"
 	var config := SceneReplicationConfig.new()
-	for property in [".:position", ".:rotation", ".:sync_pitch", ".:is_crouching", ".:is_sprinting", ".:is_downed"]:
+	for property in [".:position", ".:rotation", ".:sync_pitch", ".:is_crouching", ".:is_sprinting", ".:is_downed", ".:is_sleeping"]:
 		var path := NodePath(property)
 		config.add_property(path)
 		# Code-added properties default to spawn-only; watch them continuously.
@@ -169,6 +172,7 @@ func _ready() -> void:
 		Net.weapon_state_changed.connect(_on_weapon_state)
 		Net.body_state_changed.connect(func(fx: Dictionary): body_fx = fx)
 		Net.stumble_pushed.connect(_on_stumble)
+		Net.sleep_state_changed.connect(func(sleeping: bool): is_sleeping = sleeping)
 		if not bot_mode:
 			Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
 	else:
@@ -235,6 +239,10 @@ func _unhandled_input(event: InputEvent) -> void:
 		_refresh_viewmodels(Net.has_weapon, Net.has_pistol)
 	elif event.is_action_pressed("reload") and not is_downed and grab_count == 0:
 		Net.request_reload()
+	elif event.is_action_pressed("consume") and not is_downed and grab_count == 0:
+		Net.request_consume("auto")
+	elif event.is_action_pressed("comfort") and not is_downed and grab_count == 0:
+		Net.request_consume("comfort")
 	elif event.is_action_pressed("attack") and Input.mouse_mode == Input.MOUSE_MODE_CAPTURED \
 			and not is_downed and grab_count == 0:
 		if selected_slot == "pistol" and Net.has_pistol:
@@ -259,6 +267,21 @@ func _physics_process(delta: float) -> void:
 		return
 
 	_struggle_cooldown -= delta
+	if is_sleeping:
+		# Asleep: flat on the ground, defenseless, world running. Any strong
+		# input asks the host to wake us (violence wakes us the hard way).
+		velocity.x = 0
+		velocity.z = 0
+		if not is_on_floor():
+			velocity.y -= GRAVITY * delta
+		head.position.y = lerpf(head.position.y, 0.4, 0.15)
+		head.rotation.z = lerp_angle(head.rotation.z, 0.35, 0.1)
+		move_and_slide()
+		if Input.is_action_just_pressed("jump") or Input.is_action_just_pressed("interact") \
+				or Input.is_action_just_pressed("move_forward"):
+			Net.request_wake()
+		return
+
 	if is_downed:
 		# Downed: on the ground, immobile, camera alive.
 		velocity.x = 0
@@ -359,6 +382,10 @@ func _try_interact() -> void:
 				Net.request_open_container(_aimed.target_id)
 			"door":
 				Net.request_toggle_door(_aimed.building_id, _aimed.target_id, not _aimed.is_open)
+			"bed":
+				Net.request_rest(_aimed.building_id)
+			"tap":
+				Net.request_fill(_aimed.building_id)
 
 
 ## Revive: hold interact while aiming at a downed player.
@@ -408,6 +435,17 @@ func _tick_holds(delta: float) -> void:
 			Net.request_examine()
 	else:
 		_examine_hold = 0.0
+	# Bedroll rest: hold Z anywhere with a bedroll in your pack (beds are the
+	# better option — interact with one directly).
+	if Input.is_action_pressed("rest"):
+		_rest_hold += delta
+		if _hud != null:
+			_hud.show_message("Settling down... %d%%" % int(clampf(_rest_hold / 1.6, 0.0, 1.0) * 100.0))
+		if _rest_hold >= 1.6:
+			_rest_hold = -1.0
+			Net.request_rest(-1)
+	else:
+		_rest_hold = 0.0
 	# Amputate: the mercy mechanic. Hold G on yourself or a bitten partner —
 	# the host picks the limb (the client doesn't hold that truth).
 	if Input.is_action_pressed("amputate"):
@@ -436,10 +474,17 @@ func _tick_local_fx(delta: float) -> void:
 
 
 ## Remote body symptoms: pallor drains the capsule's color, sweat adds sheen,
-## leg trouble reads as a hitching bob, late fevers stumble. No labels.
+## leg trouble reads as a hitching bob, late fevers stumble, cold (or fever
+## chills — indistinguishable, as designed) shivers, sleepers lie flat.
 func _apply_look_visuals(delta: float, speed: float) -> void:
+	_body_mesh.rotation.x = lerp_angle(_body_mesh.rotation.x,
+		-PI * 0.5 if is_sleeping else 0.0, 0.15)
+	_body_mesh.position.y = lerpf(_body_mesh.position.y,
+		0.35 if is_sleeping else _capsule.height * 0.5, 0.15)
 	if look.is_empty() or _body_mat == null:
 		return
+	if look.get("shiver", false) and not is_sleeping:
+		_shiver_phase += delta * 40.0
 	var pallor := float(look.get("pallor", 0.0))
 	_body_mat.albedo_color = Color(0.85, 0.55, 0.25).lerp(Color(0.78, 0.76, 0.7), pallor)
 	_body_mat.roughness = 1.0 - (0.45 if look.get("sweat", false) else 0.0)
@@ -455,7 +500,9 @@ func _apply_look_visuals(delta: float, speed: float) -> void:
 			_stumble_timer = randf_range(3.0, 7.0)
 			_stumble_visual = 1.0
 	_stumble_visual = maxf(0.0, _stumble_visual - delta * 1.6)
-	_body_mesh.rotation.z = _stumble_visual * 0.2 * sin(_stumble_visual * 14.0)
+	var shiver_amount: float = 0.012 * sin(_shiver_phase) \
+		if look.get("shiver", false) and not is_sleeping else 0.0
+	_body_mesh.rotation.z = _stumble_visual * 0.2 * sin(_stumble_visual * 14.0) + shiver_amount
 
 
 func _build_pistol_viewmodel() -> void:

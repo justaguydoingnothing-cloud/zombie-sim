@@ -1,4 +1,4 @@
-# Zombie Sim - Milestones 1-5
+# Zombie Sim - Milestones 1-6
 
 Untitled co-op zombie survival simulation. Milestone 1 built the **headless
 world simulation**: a procedurally generated town whose state ticks forward on
@@ -33,6 +33,18 @@ zombie infection chain -- a bite's consequence lives ONLY on the host,
 invisible even to the bitten player's own client, surfacing purely as
 symptoms that read identically to a curable wound infection until the fever
 breaks or doesn't. Amputation is the one mercy, and it costs.
+
+Milestone 6 made **the body needy and the world consumable**: hunger,
+thirst, sleep, temperature, and morale on a two-rate time model (world
+phenomena on sim days, body phenomena on tuned play-minutes); scavenger
+groups genuinely eat now, so depletion, desperation, raids, and
+rare-but-real starvation write the town's 30-day story; fresh food spoils
+outside powered refrigeration while the grid fails region by region and
+the taps eventually die; sleep is a vulnerability decision (a sleeper is
+defenseless in a running world; if everyone sleeps, the night compresses);
+and morale never becomes a meter -- it shows up where the design wants it,
+in hidden-roll outcomes, verified statistically. Conservation evolved once
+more: worldgen + ledgered inflows == held + ledgered outflows, exact.
 
 See [docs/DESIGN.md](docs/DESIGN.md) for architecture decisions, including
 THE GRID LAW for building modules and the assets register convention in
@@ -96,6 +108,13 @@ Everything is drivable without a window (`godot --headless --path . -- <args>`):
 --secrecy-host / --secrecy-probe=IP   two instances: prove no infection data
                                       ever reaches a client
 --coop-med-host / --coop-med-probe=IP two instances: co-op treatment
+--needs-test | --temperature-test | --spoilage-grid-test
+                                      M6 pure-sim battery: two-rate curves,
+                                      hypothermia vs shelter, fridge physics
+--sleep-test | --darkness-test | --morale-test
+                                      M6 in-scene: sleep fast-pass, grid
+                                      lighting vs zombie sight, morale stats
+--sleep-host / --sleep-probe=IP       two instances: sleeper vulnerability
 ```
 
 In the town: **F** shove, **LMB** attack with the selected slot (**1**
@@ -103,3 +122,7 @@ melee / **2** pistol, **R** reload), **Space** mash to break grabs, hold
 **E** to revive a downed partner, hold **T** to treat yourself or the player
 under the crosshair (their wounds, your medicine), hold **X** to examine
 your own body, hold **G** (with a machete) for the amputation nobody wants.
+Milestone 6: **C** eat/drink (host picks the urgent one), **B** take
+comfort in something carried, **E** on a bed to rest or hold **Z** with a
+bedroll, **E** on a sink to fill empty bottles while the water still runs.
+Any strong input wakes you -- so does violence.

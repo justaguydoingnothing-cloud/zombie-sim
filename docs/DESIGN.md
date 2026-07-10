@@ -681,3 +681,169 @@ unlisted defaults to systems; cross-boundary needs are REPORTED, not
 implemented. Design authority remains with the design channel — this
 journal records decisions, implementers execute them, and an apparent
 error in a law document is reported, never patched or worked around.
+
+# Milestone 6: Needs and the Consumed World
+
+## THE TWO-RATE MODEL (the load-bearing decision, resolved)
+
+There is ONE clock — ticks — and TWO RATE FAMILIES on it. World phenomena
+(group meals, spoilage, grid decay, the M5 infection and wound rolls) run on
+SIM-CALENDAR rates: per-day rolls against days_since_outbreak. Body-need
+phenomena run on PLAY-TIME-ANCHORED rates: per-tick deltas expressed in
+real minutes at NORMAL speed (1 tick = 1 s), so hunger bites over ~44
+minutes of play (weakness at 0.8 of a 55-minute clock), thirst over ~24,
+sleep pressure over ~112 — a co-op evening naturally contains meals, water
+discipline, and the rest decision. Measured on the acceptance run: 44.3 /
+24.3 / 112.0 minutes against 44 / 24 / 112 tuned. Fast-forward accelerates
+both families together (sleeping through the night leaves you hungrier),
+determinism is untouched (rates are constants; every roll consumes
+world.rng in sorted order), and save/reload replays exactly because the
+needs values themselves are the only clocks — no transient timers.
+
+THE RULE FOR EVERY FUTURE SYSTEM: world-simulation phenomena follow sim
+time; body phenomena follow tuned play-time.
+
+ONE RECORDED EXCEPTION, flagged for design review rather than improvised
+around: temperature. The stimulus (night) lives in sim time — a night is 60
+ticks — so a play-minute-anchored drain could never make "a cold night"
+matter. Warmth therefore anchors to the cycle that drives it: one
+unprotected night outdoors reaches hypothermia (0.85 warmth per night), a
+coat buys most of a second (x0.45), interiors recover (~25 ticks), days
+drain at x0.15. Classification: temperature is a WORLD-COUPLED body
+phenomenon — it follows the clock of its stimulus. The two-rate rule stands;
+this is a refinement of which family a cycle-driven need belongs to.
+
+Also recorded: minutes_of_day() counts tick 0 as midnight while the
+datetime string SAYS "Day 0 06:00" — a pre-existing label quirk that M6's
+temperature tests surfaced. The sight model and warmth both key on
+minutes_of_day, so they are mutually consistent; the label is cosmetic
+debt.
+
+## The five needs
+
+player_needs (host-only truth, exactly like conditions: never replicated,
+surfaced only through the five channels; the effects dict's aggregated
+hidden-roll penalty is stripped before the owner push). Hunger and thirst
+climb toward 1; deep deficits become CONDITIONS in the M5 stack with
+hysteresis — weakness (+12% wind-up and -15% carry ceiling per severity),
+dehydration (-6% speed, +sway per severity). Sleep and morale never become
+conditions: they press directly on perception (sway, hearing dim) and the
+hidden rolls (+1/+2 each at their thresholds). Warmth runs 1 down past
+zero — the depth of cold IS the escalation clock (sev 1 at 0.25, sev 2 at
+0.0, sev 3 at -0.3, where trauma drains in real time and the shivering
+stops). Early hypothermia and gut sickness feed the SAME fever channel as
+the wound infection and the strain — the ambiguity family grows by two.
+
+CONTEXT AS EXTERNAL INPUT: the sim never touches the scene; the director
+pushes each player's context (indoors — static-footprint test, powered
+interior, darkness, company/isolation, exertion, trauma, sleeping) every
+0.5 s, exactly as player actions arrive. Absent context (headless) uses
+constant defaults, so fast-forward runs stay deterministic.
+
+## Groups eat — true depletion, retuned
+
+Every group covers member_count x 3 food/day through consume_item
+(group:N, reason "meal"), perishables first. The meal-shortfall fraction is
+the PRIMARY desperation driver now (0.08 x shortfall daily); buffer anxiety
+survives at half its M1 weight — well-fed hoarders still scheme, but nobody
+raids while their people eat. Five consecutive empty days start attrition
+(one member/day, event-logged); a starved-out camp's stash transfers to its
+home building's containers, so the town can loot the sad remainder and
+conservation holds. Retune: food seeding scales x2.8 over M1 levels
+(~35 aggregate days of appetite for ~30-day arcs), because the M1 curve
+was tuned for hoarding pressure, not actual mouths. Observed 30-day
+stories across seeds: 5-8 of 8 groups alive, 8-26 raids, 0-7 starvation
+deaths, 0-2 eliminations — depletion real, competition alive, annihilation
+and stasis both avoided. Variance between seeds is the story generator
+working, not noise to tune out.
+
+## Spoilage and the conversion ledger
+
+Perishables (fresh produce, 4-day clock) outside powered refrigeration
+convert daily to spoiled_food on a hidden roll with expected lifetime =
+perish_days — conversion, never deletion: convert_item writes an outflow
+row ("spoiled") and an inflow row ("spoiled_yield") in one call. Eating
+spoiled food risks gut_sickness (45%) — curable, feverish, one more thing
+that runs hot. Houses gained a fridge container (kitchen fridge finally has
+a database row behind it); powered fridges hold, failed regions thaw.
+Municipal taps are the other inflow: while water runs, empties fill
+("tap_fill"), and drinking returns the empty ("drink_yield"). THE IDENTITY
+EVOLVED: worldgen + ledgered inflows == held + ledgered outflows, per item,
+exact — verified through a 17-day spoilage window and the 30-day story
+runs. Every item is held, consumed, or spoiled; nothing silent.
+
+## The infrastructure timeline
+
+Worldgen assigns each region a power-failure day (4-18, commercial +4
+grace) and the town a water-failure day (16-26); powered/water-on are pure
+functions of the day, so fast-forward and save/reload cost nothing.
+Effects: refrigeration (above); interior sight — powered interiors x0.85,
+dead-grid interiors x0.45 (verified: same 8.3 m interior line, seen lit,
+unseen dark); the town map shows warm/cold region overlays and a water
+note. Failures announce themselves in the event log like any other town
+news. Streetlights don't yet react (built once at scene load — visual debt,
+the mechanical effects are all live). Rain collection is deliberately
+absent until M8 base territory: bottled and found water carry the load
+after the taps die.
+
+## Sleep — the vulnerability decision
+
+Rest at a bed (interactable) or anywhere with a bedroll. A sleeper is
+DEFENSELESS in a world that keeps running: lying flat (synced state,
+visible to everyone), sight profile 0.3, +6 on attack rolls against them,
+and any landed shock wakes them to a bad morning. If EVERY player sleeps,
+the host fast-forwards (the M1 FF path) until someone wakes or finishes —
+a solo player sleeping is everyone sleeping, so nights compress exactly as
+before for the hermit. Sleeping off a full pressure bar takes ~12 minutes
+of real vulnerability if a partner stays awake — co-op watches are a real
+tactical shape now. Completed indoor sleep pays morale.
+
+## Morale — the connective need
+
+Drained by darkness, isolation (only when other survivors exist — solo
+play is not a despair simulator), killing (yes, even zombies), watching a
+partner go down, monotonous diet (the fourth same-can meal pays x0.4), and
+untreated pain. Restored by company, hot meals (indoors with the grid
+alive — no cooking system yet, the context IS the stove), comfort
+consumables (whiskey, cigarettes, a book read once), completed safe sleep;
+a carried comfort item (toy, photograph) floors the drift at 0.35 — a
+pocket to hold onto. NO METER EXISTS, so acceptance is statistical: the
+same zombie rolled 400 attacks against a comforted body (53% landed) and a
+deprived one (74%) — despair is measurable only the way the design wants
+it measured, in outcomes.
+
+## Diegetics extended
+
+Self-examine now covers hunger, thirst, exhaustion, cold, and mood in
+perceived terms ("Your tongue sticks. Thinking feels like wading." — never
+numbers). Impressions fire on threshold CROSSINGS only. Appearance gains
+shiver — fever chills and real cold shake a capsule identically, which is
+the point. Sleepers visibly lie down. Fever muffling covers exhaustion's
+hearing dim through the same stand-in. Audio assets remain the standing
+debt.
+
+## Notes, debts, trust
+
+- Clothing "worn" == carried (no equip UI yet); one coat item proves the
+  channel. Wet status stubbed.
+- The tap interaction exists while water runs; sinks are use-kind
+  interactables like beds (deterministic from the plan's model names).
+- Weakness lowers the carry CEILING; already-carried overweight is not
+  confiscated — you just can't take more.
+- Latent M5 bugs found by M6's gates: raid plunder crashed on categories
+  added after its sort table (weapon/clothing — .get with sink default
+  now); scavenger desire profiles need an entry per category (clothing
+  added, same lesson as weapon).
+
+## What M7 (the Director) will want
+
+The tension signals are already host-side, cheap, and honest: per-player
+needs pressure and morale (player_needs), grid darkness by region (pure
+function), sleep states and their vulnerability windows (director), trauma
+and fever channels (effects), group desperation/starvation arcs and every
+raid/failure/collapse (event log). A Director that reads needs pressure +
+morale + darkness and schedules its horde nudges against the noise
+pipeline needs NO new state — it needs a taste function over state M6
+already maintains. The one thing it may want added: a per-player "safety
+recency" (time since last combat/injury), which the trauma decay clock
+already approximates.

@@ -368,6 +368,15 @@ func _make_door(op: Dictionary, building_id: int) -> Interactable:
 	return body
 
 
+## Furniture kinds the body can USE without a database row behind them (M6):
+## beds take the rest interaction, sinks fill bottles while the water runs.
+## Deterministic like everything else in the plan — the model name decides.
+const USE_KINDS := {
+	"bedSingle": "bed", "bedDouble": "bed", "bedBunk": "bed",
+	"kitchenSink": "tap", "bathroomSink": "tap",
+}
+
+
 func _make_furniture(op: Dictionary, building_id: int) -> Node3D:
 	var interactable: bool = op.get("inter", false)
 	var body: Node3D
@@ -377,6 +386,11 @@ func _make_furniture(op: Dictionary, building_id: int) -> Node3D:
 		body.target_id = op.cid
 		body.building_id = building_id
 		body.label = op.label
+	elif USE_KINDS.has(op.m):
+		body = Interactable.new()
+		body.kind = USE_KINDS[op.m]
+		body.building_id = building_id
+		body.label = op.m
 	elif ModuleLibrary.NO_COLLISION.has(op.m):
 		body = Node3D.new()
 	else:

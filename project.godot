@@ -113,6 +113,18 @@ slot2={
 "deadzone": 0.5,
 "events": [Object(InputEventKey,"physical_keycode":50)]
 }
+consume={
+"deadzone": 0.5,
+"events": [Object(InputEventKey,"physical_keycode":67)]
+}
+comfort={
+"deadzone": 0.5,
+"events": [Object(InputEventKey,"physical_keycode":66)]
+}
+rest={
+"deadzone": 0.5,
+"events": [Object(InputEventKey,"physical_keycode":90)]
+}
 
 [rendering]
 

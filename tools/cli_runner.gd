@@ -98,6 +98,22 @@ func _run() -> void:
 		await _coop_med_host(db_path)
 	elif _opts.has("coop-med-probe"):
 		await _coop_med_probe(_opts["coop-med-probe"])
+	elif _opts.has("needs-test"):
+		_needs_test(db_path)
+	elif _opts.has("temperature-test"):
+		_temperature_test(db_path)
+	elif _opts.has("spoilage-grid-test"):
+		_spoilage_grid_test(db_path)
+	elif _opts.has("sleep-test"):
+		await _sleep_test(db_path)
+	elif _opts.has("darkness-test"):
+		await _darkness_test(db_path)
+	elif _opts.has("morale-test"):
+		await _morale_test(db_path)
+	elif _opts.has("sleep-host"):
+		await _sleep_host(db_path)
+	elif _opts.has("sleep-probe"):
+		await _sleep_probe(_opts["sleep-probe"])
 
 
 func _quit(code: int) -> void:
@@ -129,11 +145,14 @@ func _dump_totals(db_path: String) -> void:
 		return
 	db.exec("CREATE TABLE IF NOT EXISTS player_inventory (player_id INTEGER NOT NULL, item_id INTEGER NOT NULL, quantity INTEGER NOT NULL, PRIMARY KEY (player_id, item_id))")
 	db.exec("CREATE TABLE IF NOT EXISTS consumption_log (id INTEGER PRIMARY KEY, tick INTEGER NOT NULL, owner TEXT NOT NULL, item_id INTEGER NOT NULL, quantity INTEGER NOT NULL, reason TEXT NOT NULL)")
-	# The evolved conservation identity: holdings + logged consumption is the
-	# invariant quantity. `totals` is that sum; `held`/`consumed` split it out.
+	# The evolved conservation identity (M6): every item is held, consumed,
+	# or spoiled, and the only creations are ledgered inflows (tap fills,
+	# conversion yields). `totals` = held + outflows - inflows, which must
+	# equal worldgen and never move again.
 	var totals := {}
 	var held := {}
-	var consumed := {}
+	var outflows := {}
+	var inflows := {}
 	for row in db.rows("SELECT i.name AS name, SUM(q.quantity) AS total FROM (" +
 			"SELECT item_id, quantity FROM container_items UNION ALL " +
 			"SELECT item_id, quantity FROM group_inventory UNION ALL " +
@@ -141,12 +160,17 @@ func _dump_totals(db_path: String) -> void:
 			"JOIN item_catalog i ON i.id = q.item_id GROUP BY i.name ORDER BY i.name"):
 		held[row.name] = int(row.total)
 		totals[row.name] = int(row.total)
-	for row in db.rows("SELECT i.name AS name, SUM(c.quantity) AS total FROM consumption_log c " +
-			"JOIN item_catalog i ON i.id = c.item_id GROUP BY i.name ORDER BY i.name"):
-		consumed[row.name] = int(row.total)
-		totals[row.name] = int(totals.get(row.name, 0)) + int(row.total)
+	for row in db.rows("SELECT i.name AS name, c.reason AS reason, SUM(c.quantity) AS total FROM consumption_log c " +
+			"JOIN item_catalog i ON i.id = c.item_id GROUP BY i.name, c.reason ORDER BY i.name"):
+		var reason := str(row.reason)
+		if reason == "tap_fill" or reason.ends_with("_yield"):
+			inflows[row.name] = int(inflows.get(row.name, 0)) + int(row.total)
+			totals[row.name] = int(totals.get(row.name, 0)) - int(row.total)
+		else:
+			outflows[row.name] = int(outflows.get(row.name, 0)) + int(row.total)
+			totals[row.name] = int(totals.get(row.name, 0)) + int(row.total)
 	db.close()
-	print(JSON.stringify({ "totals": totals, "held": held, "consumed": consumed }))
+	print(JSON.stringify({ "totals": totals, "held": held, "consumed": outflows, "inflows": inflows }))
 	_quit(0)
 
 
@@ -160,6 +184,7 @@ func _dump_hash(db_path: String) -> void:
 	db.exec("CREATE TABLE IF NOT EXISTS player_conditions (id INTEGER PRIMARY KEY, player_id INTEGER NOT NULL, location TEXT NOT NULL, condition TEXT NOT NULL, severity INTEGER NOT NULL DEFAULT 1, tick_applied INTEGER NOT NULL, treated INTEGER NOT NULL DEFAULT 0)")
 	db.exec("CREATE TABLE IF NOT EXISTS infection_state (player_id INTEGER PRIMARY KEY, established INTEGER NOT NULL, stage INTEGER NOT NULL DEFAULT 0, bite_tick INTEGER NOT NULL, bite_location TEXT NOT NULL, stage_tick INTEGER NOT NULL)")
 	db.exec("CREATE TABLE IF NOT EXISTS consumption_log (id INTEGER PRIMARY KEY, tick INTEGER NOT NULL, owner TEXT NOT NULL, item_id INTEGER NOT NULL, quantity INTEGER NOT NULL, reason TEXT NOT NULL)")
+	db.exec("CREATE TABLE IF NOT EXISTS player_needs (player_id INTEGER PRIMARY KEY, hunger REAL NOT NULL DEFAULT 0, thirst REAL NOT NULL DEFAULT 0, sleep REAL NOT NULL DEFAULT 0, warmth REAL NOT NULL DEFAULT 1, morale REAL NOT NULL DEFAULT 0.7, last_meals TEXT NOT NULL DEFAULT '')")
 	var table_order := {
 		"world_state": "id", "regions": "id", "buildings": "id", "containers": "id",
 		"item_catalog": "id", "container_items": "container_id, item_id",
@@ -168,7 +193,7 @@ func _dump_hash(db_path: String) -> void:
 		"player_inventory": "player_id, item_id",
 		"door_states": "building_id, door_index",
 		"player_conditions": "id", "infection_state": "player_id",
-		"consumption_log": "id",
+		"consumption_log": "id", "player_needs": "player_id",
 	}
 	var ctx := HashingContext.new()
 	ctx.start(HashingContext.HASH_SHA256)
@@ -937,9 +962,14 @@ func _wound_infection_test(db_path: String) -> void:
 	SimClock.run_ticks_blocking(SimWorld.TICKS_PER_DAY * 2)
 	var fever := BodySystem.find_condition(world, 1, "body", "fever")
 	result.fever_peak = int(fever.get("severity", 0))
-	# Late treatment: antibiotics.
+	# Late treatment: antibiotics for the infection AND dress the wound —
+	# an open untreated laceration will simply re-infect while the fever
+	# breaks (the simulation is right; the first version of this test
+	# treated the disease and left the cause).
 	var got := _acquire(world, 1, "antibiotics", 1)
+	_acquire(world, 1, "disinfectant", 1)
 	var treat_result := BodySystem.treat(world, 1, 1, "antibiotics")
+	BodySystem.treat(world, 1, 1, "disinfectant")
 	result.cured = got >= 1 and treat_result.get("ok", false) \
 		and BodySystem.find_condition(world, 1, "right_arm", "wound_infection").is_empty()
 	SimClock.run_ticks_blocking(SimWorld.TICKS_PER_DAY * 4)
@@ -1354,6 +1384,11 @@ func _z_attack(db_path: String) -> void:
 	d._tuning["embody_ambient_per_player"] = 0
 	d._tuning["embody_cap_horde"] = 0
 	_cull_embodied()
+	# A zombie may have tagged us during the settle window — the baseline
+	# measurements need a genuinely clean body (found the hard way).
+	world.player_conditions.erase(1)
+	d._trauma.erase(1)
+	d._refresh_fx(1)
 	player.bot_mode = false
 	# Face a heading with 25 m of open street so the timed run is unobstructed.
 	for heading in 8:
@@ -1634,7 +1669,8 @@ func _secrecy_host(db_path: String) -> void:
 
 
 const FORBIDDEN_TOKENS := ["infection", "infect", "strain", "establish", "incubat",
-	"bite_tick", "bite_location", "chain_severed", "stage_tick"]
+	"bite_tick", "bite_location", "chain_severed", "stage_tick",
+	"player_needs", "needs_for", "roll_penalty"]   # M6: raw needs state is host-only too
 
 
 ## --secrecy-probe=IP: joins with full payload capture on, gets bitten,
@@ -1783,6 +1819,513 @@ func _coop_med_probe(ip: String) -> void:
 	print("COOPMEDPROBE " + JSON.stringify(result))
 	await get_tree().create_timer(2.0).timeout
 	_quit(0 if result.get("ok", false) else 1)
+
+
+# --------------------------------------------------- milestone 6 modes
+
+## --needs-test: the two-rate curves. Hunger, thirst, and sleep pressure
+## cross their thresholds at the tuned play-minute marks (ticks == seconds
+## at 1x), deficits produce conditions with measured effects, and eating and
+## drinking restore through ledger rows.
+func _needs_test(db_path: String) -> void:
+	if not SimClock.load_world(db_path):
+		_quit(1)
+		return
+	SimClock.set_speed(SimClock.Speed.PAUSED)
+	var world := SimClock.world
+	world.needs_for(1)
+	var result := {}
+	# Shop before the world gets eaten: the curve run spans many sim days.
+	var got_food := _acquire(world, 1, "canned_food", 3)
+	var got_water := _acquire(world, 1, "water_bottle", 2)
+
+	# Walk ticks and record threshold crossings.
+	var crossings := { "weak": -1, "dehydrated": -1, "sleep1": -1 }
+	var start := world.current_tick
+	while world.current_tick - start < 8000:
+		SimClock.run_ticks_blocking(20)
+		var needs := world.needs_for(1)
+		if crossings.weak == -1 and float(needs.hunger) >= float(world.p("need_hunger_weak_at")):
+			crossings.weak = world.current_tick - start
+		if crossings.dehydrated == -1 and float(needs.thirst) >= float(world.p("need_thirst_dehydrated_at")):
+			crossings.dehydrated = world.current_tick - start
+		if crossings.sleep1 == -1 and float(needs.sleep) >= float(world.p("need_sleep_penalty_1_at")):
+			crossings.sleep1 = world.current_tick - start
+		if crossings.weak != -1 and crossings.dehydrated != -1 and crossings.sleep1 != -1:
+			break
+	result["crossings_min"] = { "hunger_weak": crossings.weak / 60.0,
+		"thirst_dehydrated": crossings.dehydrated / 60.0, "sleep_penalty": crossings.sleep1 / 60.0 }
+	var expected := {
+		"hunger_weak": float(world.p("need_hunger_full_min")) * float(world.p("need_hunger_weak_at")),
+		"thirst_dehydrated": float(world.p("need_thirst_full_min")) * float(world.p("need_thirst_dehydrated_at")),
+		"sleep_penalty": float(world.p("need_sleep_full_min")) * float(world.p("need_sleep_penalty_1_at")) }
+	result["expected_min"] = expected
+	var curves_ok := true
+	for key in expected:
+		var got: float = result.crossings_min[key]
+		if got < 0 or absf(got - expected[key]) > expected[key] * 0.1:
+			curves_ok = false
+
+	# Deficit conditions carry measured teeth.
+	var fx := BodySystem.effects(world, 1)
+	result["deficit_effects"] = { "windup": fx.windup_mult, "carry": fx.carry_mult,
+		"speed": fx.speed_mult, "roll_penalty": fx.roll_penalty }
+	var weak := not BodySystem.find_condition(world, 1, "body", "weakness").is_empty()
+	var dehydrated := not BodySystem.find_condition(world, 1, "body", "dehydration").is_empty()
+	var teeth_ok: bool = weak and dehydrated and fx.windup_mult > 1.05 \
+		and fx.carry_mult < 0.9 and fx.speed_mult < 0.98 and fx.roll_penalty >= 1
+
+	# Eat and drink restore, through the ledger (OUR rows — the groups have
+	# been eating this whole time too), and the conditions lift.
+	NeedsSystem.consume_meal(world, 1, false, 1.0)
+	NeedsSystem.consume_meal(world, 1, false, 1.0)
+	NeedsSystem.consume_drink(world, 1)
+	SimClock.run_ticks_blocking(2)   # let the tick re-evaluate conditions
+	var meals := 0
+	var drinks := 0
+	var yields := 0
+	for entry in world.pending_consumption:
+		if entry.owner != "player:1":
+			continue
+		match entry.reason:
+			"meal": meals += int(entry.quantity)
+			"drink": drinks += int(entry.quantity)
+			"drink_yield": yields += int(entry.quantity)
+	var needs_after := world.needs_for(1)
+	var restored_ok: bool = got_food >= 2 and got_water >= 1 \
+		and meals == 2 and drinks == 1 and yields == 1 \
+		and float(needs_after.hunger) < float(world.p("need_hunger_weak_at")) - 0.08 \
+		and BodySystem.find_condition(world, 1, "body", "weakness").is_empty()
+	result["ledger"] = { "meals": meals, "drinks": drinks, "empties_back": yields }
+	result["curves_ok"] = curves_ok
+	result["teeth_ok"] = teeth_ok
+	result["restored_ok"] = restored_ok
+	result["examine"] = BodySystem.examine_text(world, 1)
+	print("NEEDS " + JSON.stringify(result))
+	SimClock.world = null
+	_quit(0 if curves_ok and teeth_ok and restored_ok else 1)
+
+
+## --temperature-test: a cold night outdoors without a coat produces the
+## hypothermia chain; the same night indoors or clothed does not; early
+## hypothermia presents exactly like early fever to an observer.
+func _temperature_test(db_path: String) -> void:
+	if not SimClock.load_world(db_path):
+		_quit(1)
+		return
+	SimClock.set_speed(SimClock.Speed.PAUSED)
+	var world := SimClock.world
+	var result := {}
+
+	# Player 1 exposed, player 2 indoors, player 3 outdoors with a coat.
+	# Everyone shelters until nightfall (context defaults are OUTDOORS, and
+	# minutes_of_day starts at midnight — tick 0 is already night).
+	for pid in [1, 2, 3]:
+		world.needs_for(pid)
+		world.set_player_context(pid, { "indoors": true, "powered_interior": true, "dark": false,
+			"company": false, "isolated": false, "exertion": 1.0, "trauma01": 0.0, "sleeping": false })
+	_acquire(world, 3, "coat", 1)
+
+	# To nightfall (20:00), then the exposure begins with full warmth.
+	var to_night: int = (1200 - world.minutes_of_day()) / 10
+	if to_night > 0:
+		SimClock.run_ticks_blocking(to_night)
+	for pid in [1, 2, 3]:
+		world.needs_for(pid).warmth = 1.0
+	world.set_player_context(1, { "indoors": false, "powered_interior": false, "dark": true,
+		"company": false, "isolated": false, "exertion": 1.0, "trauma01": 0.0, "sleeping": false })
+	world.set_player_context(3, { "indoors": false, "powered_interior": false, "dark": true,
+		"company": false, "isolated": false, "exertion": 1.0, "trauma01": 0.0, "sleeping": false })
+	SimClock.run_ticks_blocking(58)   # most of the night, not all of it
+
+	var exposed_cold := BodySystem.find_condition(world, 1, "body", "hypothermia")
+	var indoor_cold := BodySystem.find_condition(world, 2, "body", "hypothermia")
+	var coat_cold := BodySystem.find_condition(world, 3, "body", "hypothermia")
+	result["exposed_hypothermia"] = not exposed_cold.is_empty()
+	result["indoors_hypothermia"] = not indoor_cold.is_empty()
+	result["coat_hypothermia"] = not coat_cold.is_empty()
+	result["warmth"] = { "exposed": world.needs_for(1).warmth,
+		"indoors": world.needs_for(2).warmth, "coat": world.needs_for(3).warmth }
+
+	# Ambiguity: early hypothermia vs early fever, indistinguishable outside.
+	BodySystem.add_condition(world, 2, "body", "fever", 1)
+	var cold_look := BodySystem.appearance(world, 1)
+	var fever_look := BodySystem.appearance(world, 2)
+	result["ambiguity"] = cold_look.hash() == fever_look.hash()
+	result["cold_fx_fever"] = BodySystem.effects(world, 1).fever
+	print("TEMPERATURE " + JSON.stringify(result))
+	SimClock.world = null
+	var ok: bool = result.exposed_hypothermia and not result.indoors_hypothermia \
+		and not result.coat_hypothermia and result.ambiguity and int(result.cold_fx_fever) >= 1
+	_quit(0 if ok else 1)
+
+
+## --spoilage-grid-test: perishables in a powered fridge hold; the same load
+## unrefrigerated rots on its clock; when the region's grid fails the fridge
+## follows — every conversion ledgered, identity exact.
+func _spoilage_grid_test(db_path: String) -> void:
+	if not SimClock.load_world(db_path):
+		_quit(1)
+		return
+	SimClock.set_speed(SimClock.Speed.PAUSED)
+	var world: SimWorld = SimClock.world
+	var fresh_id := world.item_id_by_name("fresh_produce")
+	var spoiled_id := world.item_id_by_name("spoiled_food")
+
+	# Find the region that fails earliest and a fridge + pantry within it.
+	var region_id := -1
+	var fail_day := 99999
+	for rid in world.regions:
+		if int(world.regions[rid].power_fail_day) < fail_day:
+			fail_day = int(world.regions[rid].power_fail_day)
+			region_id = rid
+	var fridge_id := -1
+	var pantry_id := -1
+	for cid in world.containers:
+		var container: Dictionary = world.containers[cid]
+		if int(world.buildings[container.building_id].region_id) != region_id:
+			continue
+		if container.type == "fridge" and fridge_id == -1:
+			fridge_id = cid
+		elif container.type == "pantry" and pantry_id == -1:
+			pantry_id = cid
+	if fridge_id == -1 or pantry_id == -1:
+		print(JSON.stringify({ "error": "no fridge/pantry in earliest-failing region" }))
+		_quit(2)
+		return
+
+	# Freeze the scavengers: this test is about spoilage physics, and a
+	# stocked fridge is otherwise a looting magnet (found the hard way).
+	for group_id in world.groups:
+		world.groups[group_id].state = "idle"
+		world.groups[group_id].next_decision_tick = 99999999
+
+	# Gather fresh produce into both (transfers only — conservation-safe).
+	for target in [fridge_id, pantry_id]:
+		var have: int = world.containers[target].items.get(fresh_id, 0)
+		for cid in world.containers:
+			if have >= 20 or cid == fridge_id or cid == pantry_id:
+				continue
+			have += world.transfer_item(world.containers[cid].items,
+				world.containers[target].items, fresh_id, 20 - have)
+	var fridge_start: int = world.containers[fridge_id].items.get(fresh_id, 0)
+	var pantry_start: int = world.containers[pantry_id].items.get(fresh_id, 0)
+	var total_before := _world_item_total(world)
+
+	# To the eve of the failure: the fridge holds, the pantry rots.
+	SimClock.run_ticks_blocking((fail_day - 1 - world.days_since_outbreak) * SimWorld.TICKS_PER_DAY)
+	var fridge_at_eve: int = world.containers[fridge_id].items.get(fresh_id, 0)
+	var pantry_at_eve: int = world.containers[pantry_id].items.get(fresh_id, 0)
+	# Through the failure and five days beyond: now everything rots.
+	SimClock.run_ticks_blocking(6 * SimWorld.TICKS_PER_DAY)
+	var fridge_after: int = world.containers[fridge_id].items.get(fresh_id, 0)
+
+	var spoil_out := 0
+	var spoil_in := 0
+	var out_all := 0
+	var in_all := 0
+	for entry in world.pending_consumption:
+		var reason := str(entry.reason)
+		if reason == "spoiled":
+			spoil_out += int(entry.quantity)
+		elif reason == "spoiled_yield":
+			spoil_in += int(entry.quantity)
+		if reason == "tap_fill" or reason.ends_with("_yield"):
+			in_all += int(entry.quantity)
+		else:
+			out_all += int(entry.quantity)
+	# The evolved identity: held + outflows - inflows never moves.
+	var identity: bool = _world_item_total(world) + out_all - in_all == total_before
+	var result := { "region": region_id, "fail_day": fail_day,
+		"fridge": [fridge_start, fridge_at_eve, fridge_after],
+		"pantry": [pantry_start, pantry_at_eve],
+		"spoiled_ledger": [spoil_out, spoil_in], "identity_holds": identity,
+		"powered_now": world.region_powered(region_id) }
+	print("SPOILAGE " + JSON.stringify(result))
+	SimClock.world = null
+	var ok: bool = fridge_at_eve == fridge_start and pantry_at_eve < pantry_start \
+		and fridge_after < fridge_at_eve and spoil_out == spoil_in and spoil_out > 0 \
+		and identity and not result.powered_now
+	_quit(0 if ok else 1)
+
+
+## --sleep-test: rest with a bedroll; solo sleeper == everyone asleep, so
+## the host fast-forwards; pressure sleeps off; auto-wake restores 1x.
+func _sleep_test(db_path: String) -> void:
+	var spawn := _residential_point(db_path)
+	if spawn == Vector3.INF or not await _boot_town(db_path, spawn):
+		_quit(1)
+		return
+	await get_tree().create_timer(3.0).timeout
+	var d := _director()
+	var world := SimClock.world
+	_cull_embodied()
+	_acquire(world, 1, "bedroll", 1)
+	world.needs_for(1).sleep = 0.85
+	var tick_before: int = world.current_tick
+	d.do_rest(1, -1)
+	await get_tree().create_timer(0.5).timeout
+	var speed_while_asleep: int = SimClock.speed
+	var deadline := Time.get_ticks_msec() + 30000
+	while d.is_sleeping(1) and Time.get_ticks_msec() < deadline:
+		await get_tree().create_timer(0.5).timeout
+	var result := { "ff_while_asleep": speed_while_asleep == SimClock.Speed.FAST,
+		"woke": not d.is_sleeping(1),
+		"ticks_passed": world.current_tick - tick_before,
+		"pressure_after": world.needs_for(1).sleep,
+		"speed_after": SimClock.speed, "audit": d.audit() }
+	print("SLEEP " + JSON.stringify(result))
+	SimClock.close_world()
+	var ok: bool = result.ff_while_asleep and result.woke \
+		and float(result.pressure_after) < 0.1 and result.speed_after == SimClock.Speed.NORMAL \
+		and result.ticks_passed > 200 and result.audit.identity_holds
+	_quit(0 if ok else 1)
+
+
+## --darkness-test: the same interior, powered vs failed grid — zombie sight
+## measurably shorter in the dark (the M6 lighting factor).
+func _darkness_test(db_path: String) -> void:
+	var spawn := _residential_point(db_path)
+	if spawn == Vector3.INF or not await _boot_town(db_path, spawn):
+		_quit(1)
+		return
+	await get_tree().create_timer(3.0).timeout
+	var d := _director()
+	var world := SimClock.world
+	var nav := _nav()
+	d._tuning = d._tuning.duplicate()
+	d._tuning["embody_ambient_per_player"] = 0
+	d._tuning["embody_cap_horde"] = 0
+	_cull_embodied()
+	var player := _own_player()
+
+	# Find an interior pair 8.2-12.5 m apart (between the night-dark sight
+	# range ~7.6 m and the night-lit ~14.3 m) whose EYE-HEIGHT ray is clear —
+	# the sight ray passes over sofas the walk grid calls blocked, so the
+	# physics check itself selects the pair: seen-when-powered qualifies it,
+	# then only the lighting factor changes.
+	var target_bid := -1
+	for bid in _streamer().records:
+		if _streamer().records[bid].state == StreamingManager.STATE_FULL:
+			target_bid = bid
+			break
+	if target_bid == -1 or not d.debug_spawn_interior(target_bid):
+		print(JSON.stringify({ "error": "no assembled building" }))
+		_quit(2)
+		return
+	var b: Dictionary = world.buildings[target_bid]
+	var region_id := int(b.region_id)
+	var zombie := _nearest_zombie(Vector3(b.x, 0, b.y))
+	zombie.set_physics_process(false)   # a statue with eyes
+	var seen_lit := false
+	var seen_dark := false
+	var dist := 0.0
+	var found := false
+	for bid in _streamer().records:
+		if found or _streamer().records[bid].state != StreamingManager.STATE_FULL \
+				or not nav.has_building(bid):
+			continue
+		var bb: Dictionary = world.buildings[bid]
+		region_id = int(bb.region_id)
+		var center := Vector3(bb.x, 0, bb.y)
+		for attempt in 150:
+			var pa: Vector3 = nav.random_point_near(center, 12.0)
+			var pb: Vector3 = nav.random_point_near(center, 12.0)
+			if nav.building_at(pa) != bid or nav.building_at(pb) != bid:
+				continue
+			dist = Vector2(pa.x - pb.x, pa.z - pb.z).length()
+			# The valid band moves with the clock (night multiplies sight by
+			# 0.6): compute it live so the test works at any hour.
+			var minutes: int = world.minutes_of_day()
+			var light: float = 0.6 if (minutes < 360 or minutes >= 1200) else 1.0
+			var dark_range: float = 28.0 * light * 0.45
+			var lit_range: float = 28.0 * light * 0.85
+			if dist < dark_range + 0.7 or dist > lit_range - 1.5:
+				continue
+			player.global_position = pa + Vector3(0, 0.3, 0)
+			zombie.global_position = pb
+			zombie.home_building = bid
+			var to_player: Vector3 = player.global_position - zombie.global_position
+			zombie.rotation.y = atan2(-to_player.x, -to_player.z)
+			await get_tree().physics_frame
+			await get_tree().physics_frame
+			world.regions[region_id].power_fail_day = 9999   # lights on
+			seen_lit = d.visible_player(zombie) == 1
+			if not seen_lit:
+				continue   # ray blocked or out of lit range: not our pair
+			world.regions[region_id].power_fail_day = 0      # grid dead
+			seen_dark = d.visible_player(zombie) == 1
+			found = true
+			break
+	var result := { "building": target_bid, "distance": snappedf(dist, 0.1),
+		"pair_found": found,
+		"seen_when_powered": seen_lit, "seen_when_dark": seen_dark }
+	print("DARKNESS " + JSON.stringify(result))
+	SimClock.close_world()
+	_quit(0 if found and result.seen_when_powered and not result.seen_when_dark else 1)
+
+
+## --morale-test: no meter exists, so the proof is statistical — the same
+## zombie rolls hundreds of attacks against a comforted body and a deprived
+## one; despair and exhaustion must show up in the outcome rates.
+func _morale_test(db_path: String) -> void:
+	var spawn := _residential_point(db_path)
+	if spawn == Vector3.INF or not await _boot_town(db_path, spawn):
+		_quit(1)
+		return
+	await get_tree().create_timer(3.0).timeout
+	var d := _director()
+	var world := SimClock.world
+	d._tuning = d._tuning.duplicate()
+	d._tuning["embody_ambient_per_player"] = 0
+	d._tuning["embody_cap_horde"] = 0
+	_cull_embodied()
+	var player := _own_player()
+	var zombie := await _conjure_zombie_ahead(player, 1.2)
+	if zombie == null:
+		_quit(2)
+		return
+
+	var rates := {}
+	for phase in ["comfort", "deprived"]:
+		var needs := world.needs_for(1)
+		if phase == "comfort":
+			needs.morale = 0.9
+			needs.sleep = 0.1
+		else:
+			needs.morale = 0.1
+			needs.sleep = 0.95
+		d._refresh_fx(1)
+		var landed := 0
+		var rolls := 400
+		for i in rolls:
+			var before: int = d.stats_attacks.miss
+			d.resolve_attack(zombie, 1)
+			if d.stats_attacks.miss == before:
+				landed += 1
+			# Keep the subject comparable roll to roll: no wound/fever/trauma
+			# feedback loops, no latched grabs, nobody goes down.
+			world.player_conditions.erase(1)
+			d._trauma[1] = 0.0
+			if d._grabs.has(1):
+				d._grabs.erase(1)
+				zombie.grabbed_peer = -1
+				zombie.state = "wander"
+			d._refresh_fx(1)
+			needs.morale = 0.9 if phase == "comfort" else 0.1
+			needs.sleep = 0.1 if phase == "comfort" else 0.95
+		rates[phase] = float(landed) / rolls
+	var result := { "landed_rate": rates,
+		"separation": snappedf(rates.deprived - rates.comfort, 0.001),
+		"audit": d.audit() }
+	print("MORALE " + JSON.stringify(result))
+	SimClock.close_world()
+	var ok: bool = rates.deprived > rates.comfort + 0.08 and result.audit.identity_holds
+	_quit(0 if ok else 1)
+
+
+# ----------------------------------- milestone 6: sleep co-op (2 instances)
+
+## --sleep-host: hosts, waits for the probe, sleeps while the probe stays
+## awake (must NOT fast-forward; a conjured zombie's attack must wake us),
+## then both sleep (must fast-forward), then reports.
+func _sleep_host(db_path: String) -> void:
+	if not SimClock.load_world(db_path):
+		_quit(1)
+		return
+	Net.spawn_hints[1] = _residential_point(db_path)
+	if Net.host_town() != OK:
+		_quit(1)
+		return
+	get_tree().change_scene_to_file("res://scenes/town.tscn")
+	SimClock.set_speed(SimClock.Speed.NORMAL)
+	var world := SimClock.world
+	var waited := 0.0
+	var client_peer := -1
+	while waited < 40.0:
+		await get_tree().create_timer(0.5).timeout
+		waited += 0.5
+		for peer in Net.ready_peers:
+			if peer != 1:
+				client_peer = peer
+		if client_peer != -1:
+			break
+	if client_peer == -1:
+		print("SLEEPHOST " + JSON.stringify({ "error": "no client" }))
+		_quit(2)
+		return
+	await get_tree().create_timer(3.0).timeout
+	var d := _director()
+	d._tuning = d._tuning.duplicate()
+	d._tuning["embody_ambient_per_player"] = 0
+	d._tuning["embody_cap_horde"] = 0
+	_cull_embodied()
+	_acquire(world, 1, "bedroll", 1)
+	_acquire(world, Net.player_id_for(client_peer), "bedroll", 1)
+	world.needs_for(1).sleep = 0.7
+
+	# Phase 1: host sleeps alone — real time keeps flowing, and violence
+	# finds the sleeper.
+	d.do_rest(1, -1)
+	await get_tree().create_timer(1.5).timeout
+	var solo_speed: int = SimClock.speed
+	var player := _own_player()
+	var zombie := await _conjure_zombie_ahead(player, 1.0)
+	var woke_by_violence := false
+	if zombie != null:
+		for i in 12:
+			d.resolve_attack(zombie, 1)
+			if not d.is_sleeping(1):
+				woke_by_violence = true
+				break
+			await get_tree().create_timer(0.4).timeout
+	_cull_embodied()
+
+	# Phase 2: both sleep — the night compresses.
+	world.needs_for(1).sleep = 0.6
+	world.needs_for(Net.player_id_for(client_peer)).sleep = 0.6
+	d.do_rest(1, -1)
+	var both_deadline := Time.get_ticks_msec() + 25000
+	var ff_seen := false
+	while Time.get_ticks_msec() < both_deadline:
+		await get_tree().create_timer(0.3).timeout
+		if SimClock.speed == SimClock.Speed.FAST:
+			ff_seen = true
+		if not d.is_sleeping(1):
+			break
+	var result := { "solo_sleep_stayed_realtime": solo_speed == SimClock.Speed.NORMAL,
+		"violence_woke_sleeper": woke_by_violence, "both_asleep_fastforward": ff_seen,
+		"speed_after": SimClock.speed }
+	print("SLEEPHOST " + JSON.stringify(result))
+	SimClock.close_world()
+	_quit(0 if result.solo_sleep_stayed_realtime and woke_by_violence and ff_seen else 1)
+
+
+## --sleep-probe=IP: joins, watches the host body lie down (synced state),
+## stays awake through phase 1, then sleeps for phase 2.
+func _sleep_probe(ip: String) -> void:
+	Net.join(ip)
+	var waited := 0.0
+	while Net.mode != "town" and waited < 15.0:
+		await get_tree().create_timer(0.4).timeout
+		waited += 0.4
+	await get_tree().create_timer(5.0).timeout
+	var players := get_tree().current_scene.get_node_or_null("Players")
+	var host_body = players.get_node_or_null("1") if players != null else null
+	# Watch the host lie down (replicated is_sleeping — the body wears it).
+	var saw_host_sleep := false
+	var deadline := Time.get_ticks_msec() + 20000
+	while Time.get_ticks_msec() < deadline:
+		await get_tree().create_timer(0.4).timeout
+		if host_body != null and host_body.get("is_sleeping") == true:
+			saw_host_sleep = true
+			break
+	# Stay awake while the host takes its lumps, then join the night shift.
+	await get_tree().create_timer(8.0).timeout
+	Net.request_rest(-1)
+	await get_tree().create_timer(15.0).timeout
+	print("SLEEPPROBE " + JSON.stringify({ "saw_host_sleep": saw_host_sleep }))
+	_quit(0 if saw_host_sleep else 1)
 
 
 # ------------------------------------------------------- milestone 3 modes

@@ -880,6 +880,92 @@ func push_treat_result(peer: int, result: Dictionary) -> void:
 		_rpc_treat_result.rpc_id(peer, result)
 
 
+# ------------------------------------------------- Milestone 6: the needs
+# Eat, drink, comfort, fill, rest, wake — the same pattern as ever: client
+# requests, host resolves against its own truth (inventory, context, water
+# schedule), feedback returns as impressions. No needs data rides any of
+# these payloads; sleep state is a boolean the body wears openly.
+
+signal sleep_state_changed(sleeping: bool)
+
+
+func request_consume(kind := "auto") -> void:
+	if is_authority():
+		if _director() != null:
+			_director().do_consume(1, kind)
+	else:
+		_rpc_request_consume.rpc_id(1, kind)
+
+
+func request_rest(building_id := -1) -> void:
+	if is_authority():
+		if _director() != null:
+			_director().do_rest(1, building_id)
+	else:
+		_rpc_request_rest.rpc_id(1, building_id)
+
+
+func request_wake() -> void:
+	if is_authority():
+		if _director() != null:
+			_director().do_wake(1)
+	else:
+		_rpc_request_wake.rpc_id(1)
+
+
+func request_fill(building_id: int) -> void:
+	if is_authority():
+		if _director() != null:
+			_director().do_fill(1, building_id)
+	else:
+		_rpc_request_fill.rpc_id(1, building_id)
+
+
+func push_sleep_state(peer: int, sleeping: bool) -> void:
+	if peer == 1:
+		sleep_state_changed.emit(sleeping)
+	elif _peer_alive(peer):
+		_rpc_sleep_state.rpc_id(peer, sleeping)
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _rpc_request_consume(kind: String) -> void:
+	if is_authority() and _director() != null:
+		_director().do_consume(multiplayer.get_remote_sender_id(), kind)
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _rpc_request_rest(building_id: int) -> void:
+	if not is_authority() or _director() == null:
+		return
+	var sender := multiplayer.get_remote_sender_id()
+	if building_id != -1 and not _sender_in_range_of_building(sender, building_id):
+		return
+	_director().do_rest(sender, building_id)
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _rpc_request_wake() -> void:
+	if is_authority() and _director() != null:
+		_director().do_wake(multiplayer.get_remote_sender_id())
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _rpc_request_fill(building_id: int) -> void:
+	if not is_authority() or _director() == null:
+		return
+	var sender := multiplayer.get_remote_sender_id()
+	if not _sender_in_range_of_building(sender, building_id):
+		return
+	_director().do_fill(sender, building_id)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _rpc_sleep_state(sleeping: bool) -> void:
+	capture("sleep_state", [sleeping])
+	sleep_state_changed.emit(sleeping)
+
+
 # Debug/acceptance: compare a building's deterministic plan hash across peers.
 signal plan_hash_received(building_id: int, hash_text: String)
 

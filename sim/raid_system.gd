@@ -5,9 +5,11 @@ extends RefCounted
 ## reduces member counts, nothing more. Items are only ever moved.
 
 
-## Called once per in-game day. Groups short of their own idea of "enough"
-## get desperate; only groups at or above their target relax. In between,
-## failed trips (see ScavengerSystem) do the pushing.
+## Called once per in-game day, AFTER NeedsSystem.daily_group_meals. Since M6
+## the PRIMARY desperation driver is consumption failure — a group that could
+## not put today's food in its members is desperate in the only way that
+## matters. Buffer anxiety (supply days vs archetype target) survives as the
+## secondary pressure at reduced weight, so well-fed hoarders still scheme.
 func daily_needs_update(world: SimWorld) -> void:
 	for group_id in world.groups:
 		var g: Dictionary = world.groups[group_id]
@@ -17,10 +19,13 @@ func daily_needs_update(world: SimWorld) -> void:
 			if archetype.name == g.archetype:
 				target = float(archetype.food_target_days)
 		var before: float = g.desperation
-		if supply < float(world.p("low_supply_days")):
-			g.desperation = minf(1.0, g.desperation + 2.0 * float(world.p("desperation_daily_low")))
-		elif supply < target * 0.6:
+		var shortfall: float = g.get("meal_shortfall", 0.0)   # 0..1, set at today's meal
+		if shortfall > 0.05:
+			g.desperation = minf(1.0, g.desperation + float(world.p("desperation_meal_fail")) * shortfall)
+		elif supply < float(world.p("low_supply_days")):
 			g.desperation = minf(1.0, g.desperation + float(world.p("desperation_daily_low")))
+		elif supply < target * 0.6:
+			g.desperation = minf(1.0, g.desperation + float(world.p("desperation_daily_low")) * 0.5)
 		elif supply >= target:
 			g.desperation = maxf(0.0, g.desperation - float(world.p("desperation_daily_relief")))
 		var threshold := float(world.p("raid_threshold"))
@@ -72,9 +77,11 @@ func _plunder(world: SimWorld, loser: Dictionary, winner: Dictionary, fraction: 
 	var moved := 0
 	var ids: Array = loser.inventory.keys()
 	ids.sort_custom(func(a, b):
+		# .get with a sink default: categories added after this list (weapon,
+		# clothing, whatever comes next) plunder last instead of crashing.
 		var order := { "food": 0, "medical": 1, "ammo": 2, "fuel": 3, "tool": 4, "comfort": 5 }
-		var oa: int = order[world.items[a].category]
-		var ob: int = order[world.items[b].category]
+		var oa: int = order.get(world.items[a].category, 9)
+		var ob: int = order.get(world.items[b].category, 9)
 		return oa < ob if oa != ob else a < b)
 	for item_id in ids:
 		var qty := int(ceil(loser.inventory.get(item_id, 0) * fraction))

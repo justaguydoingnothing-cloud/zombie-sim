@@ -1,14 +1,78 @@
 {
-	"id": "kitchen_small",
-	"size": [2, 2],
-	"windows": ["n", "w"],
-	"slots": [
-		{ "model": "kitchenFridge", "pos": [0.50, 0.35], "rot": 0, "p": 1.0 },
-		{ "model": "kitchenCabinetDrawer", "pos": [1.30, 0.30], "rot": 0, "p": 1.0, "role": "pantry" },
-		{ "model": "kitchenSink", "pos": [2.15, 0.30], "rot": 0, "p": 1.0 },
-		{ "model": "kitchenStove", "pos": [3.00, 0.30], "rot": 0, "p": 1.0 },
-		{ "model": "table", "pos": [1.60, 2.90], "rot": 90, "p": 0.8 },
-		{ "model": "chair", "pos": [0.95, 2.90], "rot": 90, "p": 0.7 },
-		{ "model": "trashcan", "pos": [3.55, 0.60], "rot": 0, "p": 0.6 }
-	]
+ "id": "kitchen_small",
+ "size": [
+  2,
+  2
+ ],
+ "windows": [
+  "n",
+  "w"
+ ],
+ "slots": [
+  {
+   "model": "kitchenFridge",
+   "pos": [
+    0.5,
+    0.35
+   ],
+   "rot": 0,
+   "p": 1.0,
+   "role": "fridge"
+  },
+  {
+   "model": "kitchenCabinetDrawer",
+   "pos": [
+    1.3,
+    0.3
+   ],
+   "rot": 0,
+   "p": 1.0,
+   "role": "pantry"
+  },
+  {
+   "model": "kitchenSink",
+   "pos": [
+    2.15,
+    0.3
+   ],
+   "rot": 0,
+   "p": 1.0
+  },
+  {
+   "model": "kitchenStove",
+   "pos": [
+    3.0,
+    0.3
+   ],
+   "rot": 0,
+   "p": 1.0
+  },
+  {
+   "model": "table",
+   "pos": [
+    1.6,
+    2.9
+   ],
+   "rot": 90,
+   "p": 0.8
+  },
+  {
+   "model": "chair",
+   "pos": [
+    0.95,
+    2.9
+   ],
+   "rot": 90,
+   "p": 0.7
+  },
+  {
+   "model": "trashcan",
+   "pos": [
+    3.55,
+    0.6
+   ],
+   "rot": 0,
+   "p": 0.6
+  }
+ ]
 }

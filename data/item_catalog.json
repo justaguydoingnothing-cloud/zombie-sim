@@ -1,7 +1,7 @@
 [
 	{ "name": "canned_food",    "category": "food",    "weight": 0.5,  "spoils": 0 },
 	{ "name": "dried_meat",     "category": "food",    "weight": 0.3,  "spoils": 0 },
-	{ "name": "fresh_produce",  "category": "food",    "weight": 0.4,  "spoils": 1 },
+	{ "name": "fresh_produce",  "category": "food",    "weight": 0.4,  "spoils": 1, "perish_days": 4 },
 	{ "name": "mre",            "category": "food",    "weight": 0.6,  "spoils": 0 },
 	{ "name": "water_bottle",   "category": "food",    "weight": 1.0,  "spoils": 0 },
 	{ "name": "bandages",       "category": "medical", "weight": 0.1,  "spoils": 0 },
@@ -24,5 +24,13 @@
 	{ "name": "disinfectant",   "category": "medical", "weight": 0.3,  "spoils": 0 },
 	{ "name": "splint",         "category": "medical", "weight": 0.4,  "spoils": 0 },
 	{ "name": "pistol",         "category": "weapon",  "weight": 1.1,  "spoils": 0 },
-	{ "name": "machete",        "category": "weapon",  "weight": 0.9,  "spoils": 0 }
+	{ "name": "machete",        "category": "weapon",  "weight": 0.9,  "spoils": 0 },
+	{ "name": "dried_beans",    "category": "food",    "weight": 0.5,  "spoils": 0 },
+	{ "name": "spoiled_food",   "category": "food",    "weight": 0.4,  "spoils": 0 },
+	{ "name": "empty_bottle",   "category": "tool",    "weight": 0.15, "spoils": 0 },
+	{ "name": "coat",           "category": "clothing","weight": 1.8,  "spoils": 0 },
+	{ "name": "bedroll",        "category": "tool",    "weight": 2.2,  "spoils": 0 },
+	{ "name": "book",           "category": "comfort", "weight": 0.4,  "spoils": 0 },
+	{ "name": "toy_bear",       "category": "comfort", "weight": 0.3,  "spoils": 0 },
+	{ "name": "photograph",     "category": "comfort", "weight": 0.02, "spoils": 0 }
 ]

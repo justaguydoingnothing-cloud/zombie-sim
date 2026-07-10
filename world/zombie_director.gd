@@ -88,13 +88,20 @@ func visible_player(zombie: Zombie) -> int:
 		if minutes < 360 or minutes >= 1200:
 			light = float(p("night_sight_factor"))
 	if zombie.home_building != -1:
-		light *= float(p("interior_sight_factor"))
+		# M6: interior light depends on the grid now. A powered interior is
+		# lit; a dead region's rooms are properly dark — measurably shorter
+		# sight, which cuts both ways.
+		var building: Dictionary = SimClock.world.buildings.get(zombie.home_building, {})
+		var lit: bool = not building.is_empty() and SimClock.world.region_powered(int(building.region_id))
+		light *= float(p("interior_lit_factor")) if lit else float(p("interior_dark_factor"))
 	var space := zombie.get_world_3d().direct_space_state
 	for body in players_node.get_children():
 		if body.get("is_downed") == true:
 			continue
 		var profile := 1.0
-		if body.get("is_crouching") == true:
+		if body.get("is_sleeping") == true:
+			profile = float(p("sleeping_profile"))
+		elif body.get("is_crouching") == true:
 			profile = float(p("crouch_profile"))
 		elif body.get("is_sprinting") == true:
 			profile = float(p("sprint_profile"))
@@ -429,6 +436,8 @@ func _on_zombie_killed(zombie: Zombie, peer: int) -> void:
 	SimClock.world.kill_zombie(zombie.source_kind, zombie.source_id, Net.player_id_for(peer),
 		zombie.global_position.x, zombie.global_position.z)
 	stats.kills += 1
+	# Killing costs something even when it saves you (M6 morale).
+	NeedsSystem.on_kill(SimClock.world, Net.player_id_for(peer))
 	_corpses[zombie.zombie_id] = float(p("corpse_despawn"))
 	Net.broadcast_zombie_dead(zombie.zombie_id)
 
@@ -496,7 +505,10 @@ func resolve_attack(zombie: Zombie, peer: int) -> void:
 		mods += int(p("atk_mod_grabbed"))
 	if downed:
 		mods += int(p("atk_mod_downed"))
+	if _sleeping.has(peer):
+		mods += int(p("atk_mod_sleeping"))   # the vulnerability decision, cashed in
 	mods += int(_effects(pid).fever)   # fever raises every hidden-roll difficulty
+	mods += int(_effects(pid).roll_penalty)   # exhaustion and despair (M6)
 
 	var margin := _rng.randi_range(1, 20) + mods - 11
 	var crawler: bool = Zombie.VARIANTS[zombie.variant % Zombie.VARIANTS.size()].crawler
@@ -592,6 +604,9 @@ func add_trauma(peer: int, amount: float) -> void:
 	var factor: float = float(p("painkiller_factor")) if _painkiller.get(peer, 0.0) > 0.0 else 1.0
 	var threshold := float(p("trauma_downed_threshold"))
 	_trauma[peer] = clampf(_trauma.get(peer, 0.0) + amount * factor, 0.0, threshold)
+	# Violence wakes the sleeping (M6): any landed shock ends the nap.
+	if amount > 0.5 and _sleeping.has(peer):
+		do_wake(peer, "violence")
 	if _trauma[peer] >= threshold and not _downed.has(peer):
 		_go_down(peer)
 
@@ -615,6 +630,7 @@ func _tick_body(delta: float) -> void:
 	if _fx_timer > 0.0:
 		return
 	_fx_timer = 0.5
+	_tick_needs_layer()
 	for body in players_node.get_children():
 		var peer := int(str(body.name))
 		var pid := Net.player_id_for(peer)
@@ -669,6 +685,7 @@ func _push_body_state(peer: int) -> void:
 	var fx: Dictionary = _effects(pid).duplicate()
 	fx["trauma"] = snappedf(_trauma.get(peer, 0.0) / float(p("trauma_downed_threshold")), 0.01)
 	fx["painkiller"] = _painkiller.get(peer, 0.0) > 0.0
+	fx.erase("roll_penalty")   # host-only: hidden-roll difficulty never ships
 	var fever := int(fx.fever)
 	if fever > int(_last_fever.get(peer, 0)) and FEVER_IMPRESSIONS.has(fever):
 		Net.push_impression(peer, FEVER_IMPRESSIONS[fever])
@@ -766,6 +783,12 @@ func _go_down(peer: int) -> void:
 				zombie._has_goal = false
 		_grabs.erase(peer)
 	SimClock.world.log_event("player", "Survivor %d was dragged down by the dead." % Net.player_id_for(peer))
+	# Watching a partner go under leaves a mark (M6 morale).
+	var body := players_node.get_node_or_null(str(peer))
+	if body != null:
+		for other in players_node.get_children():
+			if other != body and other.global_position.distance_to(body.global_position) < 30.0:
+				NeedsSystem.on_witness_down(SimClock.world, Net.player_id_for(int(str(other.name))))
 	Net.push_grab_state(peer, 0, 0)
 	Net.push_downed(peer, true)
 
@@ -808,6 +831,205 @@ func do_revive(reviver_peer: int, target_peer: int) -> void:
 	_trauma[target_peer] = float(p("trauma_downed_threshold")) * 0.6
 	SimClock.world.log_event("player", "Survivor %d revived survivor %d." % [reviver_peer, target_peer])
 	Net.push_downed(target_peer, false)
+
+
+# ------------------------------------------------------ needs, sleep (M6)
+# The director is the sim's eyes on the scene: every 0.5 s it pushes each
+# player's CONTEXT (indoors, powered, darkness, company, exertion) into the
+# world as an external input — the sim never touches the scene tree. Sleep
+# is the vulnerability decision: a sleeper is defenseless while the world
+# runs; if everyone sleeps at once the host fast-forwards time for all.
+
+var _sleeping := {}              # peer -> true
+var _ff_by_sleep := false
+var _consume_cd := {}            # peer -> msec of last consume
+var _need_buckets := {}          # peer -> {need: bucket} for state-change impressions
+
+const NEED_IMPRESSIONS := {
+	"hunger": [[0.5, "Your stomach growls."], [0.8, "You are dizzy with hunger."]],
+	"thirst": [[0.5, "Your mouth is dry."], [0.75, "Thirst is all you can think about."]],
+	"sleep": [[0.55, "Your eyelids keep dropping."], [0.8, "You are running on fumes."]],
+}
+
+
+func do_rest(peer: int, building_id: int) -> void:
+	if SimClock.world == null or _downed.has(peer) or _grabs.has(peer) or _sleeping.has(peer):
+		return
+	var pid := Net.player_id_for(peer)
+	if building_id == -1:
+		# Bedroll rest: anywhere, if you carry one.
+		var bedroll_id := SimClock.world.item_id_by_name("bedroll")
+		if SimClock.world.player_inventory(pid).get(bedroll_id, 0) <= 0:
+			Net.push_impression(peer, "Nowhere to lie down — you'd need a bedroll out here.")
+			return
+	_sleeping[peer] = true
+	Net.push_sleep_state(peer, true)
+	Net.push_impression(peer, "You lie down. The world does not stop with you.")
+	SimClock.world.log_event("body", "Survivor %d lay down to sleep." % pid)
+	_check_sleep_ff()
+
+
+func do_wake(peer: int, reason := "chose") -> void:
+	if not _sleeping.has(peer):
+		return
+	_sleeping.erase(peer)
+	Net.push_sleep_state(peer, false)
+	if reason == "violence":
+		Net.push_impression(peer, "You wake to hands on you.")
+	_check_sleep_ff()
+
+
+func is_sleeping(peer: int) -> bool:
+	return _sleeping.has(peer)
+
+
+## Everyone asleep -> the night passes for all (host-arbitrated). Anyone
+## awake -> real time, and the sleepers take their chances in it.
+func _check_sleep_ff() -> void:
+	var bodies := players_node.get_children()
+	var all_asleep: bool = not bodies.is_empty()
+	for body in bodies:
+		if not _sleeping.has(int(str(body.name))):
+			all_asleep = false
+	if all_asleep and not _ff_by_sleep:
+		_ff_by_sleep = true
+		SimClock.set_speed(SimClock.Speed.FAST)
+	elif not all_asleep and _ff_by_sleep:
+		_ff_by_sleep = false
+		SimClock.set_speed(SimClock.Speed.NORMAL)
+
+
+func _tick_needs_layer() -> void:
+	var world := SimClock.world
+	for body in players_node.get_children():
+		var peer := int(str(body.name))
+		var pid := Net.player_id_for(peer)
+		world.needs_for(pid)   # ensure the row exists from first presence
+
+		# Context: the sim's window into the scene, pushed not pulled.
+		var indoors := _is_indoors(body.global_position)
+		var region_id: int = world.nearest_region_id(body.global_position.x, body.global_position.z)
+		var powered := world.region_powered(region_id)
+		var minutes: int = world.minutes_of_day()
+		var night: bool = minutes < 360 or minutes >= 1200
+		var others := 0
+		var company := false
+		for other in players_node.get_children():
+			if other == body:
+				continue
+			others += 1
+			if other.global_position.distance_to(body.global_position) < 15.0:
+				company = true
+		world.set_player_context(pid, {
+			"indoors": indoors, "powered_interior": indoors and powered,
+			"dark": night and (not indoors or not powered),
+			"company": company, "isolated": others > 0 and not company,
+			"exertion": float(p("need_exertion_factor")) if body.get("is_sprinting") == true else 1.0,
+			"trauma01": _trauma.get(peer, 0.0) / float(p("trauma_downed_threshold")),
+			"sleeping": _sleeping.has(peer),
+		})
+
+		# Deep cold is a real-time emergency once shivering stops.
+		if int(_effects(pid).cold) >= 3 and not _downed.has(peer):
+			add_trauma(peer, float(p("trauma_cold_per_sec")) * 0.5)
+
+		# Sleep completion: rested through, the reward lands.
+		if _sleeping.has(peer):
+			var needs: Dictionary = world.needs_for(pid)
+			if float(needs.sleep) <= 0.05:
+				NeedsSystem.on_safe_sleep(world, pid, indoors)
+				do_wake(peer)
+				Net.push_impression(peer, "You wake, actually rested, into the same world.")
+				_refresh_fx(pid)
+
+		_push_need_impressions(peer, pid)
+
+
+## Approximate indoors test against static footprints — the host may not
+## have remote players' buildings assembled, so this never needs geometry.
+func _is_indoors(pos: Vector3) -> bool:
+	if SimClock.world == null:
+		return false
+	for building_id in SimClock.world.buildings:
+		var b: Dictionary = SimClock.world.buildings[building_id]
+		if absf(pos.x - float(b.x)) > 22.0 or absf(pos.z - float(b.y)) > 22.0:
+			continue
+		var half: Vector2 = NavService.TYPE_HALF.get(str(b.type), Vector2(7, 4))
+		if absf(pos.x - float(b.x)) <= half.x and absf(pos.z - float(b.y)) <= half.y:
+			return true
+	return false
+
+
+## Threshold-crossing impressions: state changes only, so they repeat rarely
+## by construction (the M5 rule, extended to the needs).
+func _push_need_impressions(peer: int, pid: int) -> void:
+	var needs: Dictionary = SimClock.world.needs_for(pid)
+	if not _need_buckets.has(peer):
+		_need_buckets[peer] = {}
+	var buckets: Dictionary = _need_buckets[peer]
+	for need_name in NEED_IMPRESSIONS:
+		var value := float(needs[need_name])
+		var level := 0
+		var text := ""
+		for entry in NEED_IMPRESSIONS[need_name]:
+			if value >= float(entry[0]):
+				level += 1
+				text = entry[1]
+		if level > int(buckets.get(need_name, 0)) and text != "":
+			Net.push_impression(peer, text)
+		buckets[need_name] = level
+	# Warmth and morale fall, not climb — their crossings run the other way.
+	var warmth := float(needs.warmth)
+	var cold_level := (2 if warmth <= float(p("hypothermia_at")) else (1 if warmth < 0.5 else 0))
+	if cold_level > int(buckets.get("cold", 0)):
+		Net.push_impression(peer, "Cold is soaking into you." if cold_level == 1
+			else "You can't stop shaking.")
+	buckets["cold"] = cold_level
+	var morale := float(needs.morale)
+	var low_level := (2 if morale <= float(p("morale_penalty_2_at")) else (1 if morale <= float(p("morale_penalty_1_at")) else 0))
+	if low_level > int(buckets.get("low", 0)):
+		Net.push_impression(peer, "Everything feels heavier than it should." if low_level == 1
+			else "It is hard to remember what any of this is for.")
+	buckets["low"] = low_level
+
+
+func do_consume(peer: int, kind: String) -> void:
+	if SimClock.world == null or _downed.has(peer) or _grabs.has(peer) or _sleeping.has(peer):
+		return
+	var now := Time.get_ticks_msec()
+	if now - int(_consume_cd.get(peer, -100000)) < 1200:
+		return
+	var pid := Net.player_id_for(peer)
+	var world := SimClock.world
+	var ctx := world.context_for(pid)
+	var result: Dictionary
+	match kind:
+		"drink":
+			result = NeedsSystem.consume_drink(world, pid)
+		"meal":
+			result = NeedsSystem.consume_meal(world, pid, bool(ctx.powered_interior), _rng.randf())
+		"comfort":
+			result = NeedsSystem.consume_comfort(world, pid)
+		_:
+			# Auto: the thirstier of the two, water permitting.
+			var needs := world.needs_for(pid)
+			var water_id := world.item_id_by_name("water_bottle")
+			if float(needs.thirst) >= float(needs.hunger) and world.player_inventory(pid).get(water_id, 0) > 0:
+				result = NeedsSystem.consume_drink(world, pid)
+			else:
+				result = NeedsSystem.consume_meal(world, pid, bool(ctx.powered_interior), _rng.randf())
+	if result.ok:
+		_consume_cd[peer] = now
+		_refresh_fx(pid)
+		_push_body_state(peer)
+	Net.push_impression(peer, result.get("message", result.get("reason", "")))
+
+
+func do_fill(peer: int, building_id: int) -> void:
+	if SimClock.world == null or _downed.has(peer):
+		return
+	var result := NeedsSystem.fill_bottle(SimClock.world, Net.player_id_for(peer))
+	Net.push_impression(peer, result.get("message", result.get("reason", "")))
 
 
 # ------------------------------------------------ treatment and amputation

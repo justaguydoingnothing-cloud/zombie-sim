@@ -46,6 +46,16 @@ var next_condition_id := 1
 var pending_consumption: Array = []   # ledger rows not yet flushed
 var consumption_seq := 0       # total ledger rows ever (db rows + pending)
 
+# Milestone 6: needs and the consumed world. player_needs is host-only body
+# state like conditions (never replicated; symptoms only). player_context is
+# TRANSIENT scene-layer input (indoors/darkness/company/exertion) pushed by
+# the director — an external input like player actions, constant defaults
+# when absent so headless runs stay deterministic. water_fail_day and the
+# regions' power_fail_day make powered/water-on pure functions of the day.
+var player_needs := {}         # player_id -> {hunger, thirst, sleep, warmth, morale, last_meals}
+var player_context := {}       # player_id -> {indoors, powered_interior, dark, company, isolated, exertion, trauma01, sleeping} (transient)
+var water_fail_day := 21
+
 var pending_log: Array = []    # event rows not yet flushed: {tick, event_type, message, data}
 var log_seq := 0               # total events ever logged (db rows + pending)
 
@@ -69,8 +79,15 @@ func advance_tick() -> void:
 	_scavengers.tick(self)
 	_noise.tick(self)
 	_hordes.tick(self)
+	NeedsSystem.tick(self)
 	if current_tick % TICKS_PER_DAY == 0:
 		days_since_outbreak += 1
+		# Order matters: groups eat first, so the desperation update reads
+		# today's meal outcome; spoilage before body rolls so a fresh gut
+		# has today's food truth; grid failure announcements last-but-logged.
+		NeedsSystem.daily_group_meals(self)
+		NeedsSystem.daily_spoilage(self)
+		NeedsSystem.daily_infrastructure(self)
 		_raids.daily_needs_update(self)
 		BodySystem.daily_tick(self)
 		log_event("day", "Day %d begins." % days_since_outbreak)
@@ -141,6 +158,28 @@ func consume_item(owner: String, inv: Dictionary, item_id: int, qty: int, reason
 	return used
 
 
+## Inflow side of the ledger (M6): municipal taps while the water runs, and
+## conversion yields (spoiled variants appearing, empties coming back from a
+## drink). Reasons on inflow rows end in "_yield" or are "tap_fill"; the
+## identity becomes worldgen + inflows == held + outflows, per item, exact.
+func spawn_item(owner: String, inv: Dictionary, item_id: int, qty: int, reason: String) -> void:
+	if qty <= 0:
+		return
+	inv[item_id] = inv.get(item_id, 0) + qty
+	consumption_seq += 1
+	pending_consumption.append({ "seq": consumption_seq, "tick": current_tick,
+		"owner": owner, "item_id": item_id, "quantity": qty, "reason": reason })
+
+
+## One item becomes another (spoilage, drinking a bottle down to an empty):
+## an outflow row and an inflow row in the same call — nothing silent.
+func convert_item(owner: String, inv: Dictionary, from_id: int, to_id: int, qty: int, reason: String) -> int:
+	var converted := consume_item(owner, inv, from_id, qty, reason)
+	if converted > 0:
+		spawn_item(owner, inv, to_id, converted, reason + "_yield")
+	return converted
+
+
 func item_id_by_name(item_name: String) -> int:
 	for item_id in items:
 		if items[item_id].name == item_name:
@@ -152,6 +191,37 @@ func conditions_for(player_id: int) -> Array:
 	if not player_conditions.has(player_id):
 		player_conditions[player_id] = []
 	return player_conditions[player_id]
+
+
+func needs_for(player_id: int) -> Dictionary:
+	if not player_needs.has(player_id):
+		player_needs[player_id] = { "hunger": 0.0, "thirst": 0.0, "sleep": 0.0,
+			"warmth": 1.0, "morale": 0.7, "last_meals": "" }
+	return player_needs[player_id]
+
+
+func context_for(player_id: int) -> Dictionary:
+	# Constant defaults when no scene layer pushes context (headless runs):
+	# outdoors, alone-but-not-isolated, unexerted — deterministic.
+	return player_context.get(player_id, { "indoors": false, "powered_interior": false,
+		"dark": false, "company": false, "isolated": false, "exertion": 1.0,
+		"trauma01": 0.0, "sleeping": false })
+
+
+func set_player_context(player_id: int, ctx: Dictionary) -> void:
+	player_context[player_id] = ctx
+
+
+# --------------------------------------------- infrastructure clock (M6)
+
+func region_powered(region_id: int) -> bool:
+	if not regions.has(region_id):
+		return false
+	return days_since_outbreak < int(regions[region_id].get("power_fail_day", 10))
+
+
+func water_on() -> bool:
+	return days_since_outbreak < water_fail_day
 
 
 func inventory_weight(inv: Dictionary) -> float:
@@ -216,6 +286,23 @@ func load_from_db(p_db_path: String) -> bool:
 		db.exec("ALTER TABLE world_state ADD COLUMN zombies_killed INTEGER NOT NULL DEFAULT 0")
 		db.exec("UPDATE world_state SET initial_zombies = (SELECT COALESCE(SUM(zombie_density),0) FROM regions) + (SELECT COALESCE(SUM(size),0) FROM hordes) + (SELECT COALESCE(SUM(drifters),0) FROM noise_events)")
 
+	# Pre-M6 worlds lack the decay-timeline and needs columns; add them with
+	# seed-derived values so old worlds get a coherent (if late-assigned)
+	# infrastructure schedule.
+	if int(db.scalar("SELECT COUNT(*) FROM pragma_table_info('world_state') WHERE name='water_fail_day'", [], 0)) == 0:
+		var seed_now := int(db.scalar("SELECT world_seed FROM world_state", [], 0))
+		db.exec("ALTER TABLE world_state ADD COLUMN water_fail_day INTEGER NOT NULL DEFAULT 21")
+		db.exec("UPDATE world_state SET water_fail_day = ?", [16 + (absi(hash("water:%d" % seed_now)) % 11)])
+		db.exec("ALTER TABLE regions ADD COLUMN power_fail_day INTEGER NOT NULL DEFAULT 10")
+		for row in db.rows("SELECT id FROM regions"):
+			db.exec("UPDATE regions SET power_fail_day = ? WHERE id = ?",
+				[4 + (absi(hash("power:%d:%d" % [seed_now, int(row.id)])) % 15), int(row.id)])
+	if int(db.scalar("SELECT COUNT(*) FROM pragma_table_info('item_catalog') WHERE name='perish_days'", [], 0)) == 0:
+		db.exec("ALTER TABLE item_catalog ADD COLUMN perish_days INTEGER NOT NULL DEFAULT 0")
+		db.exec("UPDATE item_catalog SET perish_days = 4 WHERE name = 'fresh_produce'")
+	if int(db.scalar("SELECT COUNT(*) FROM pragma_table_info('npc_groups') WHERE name='starve_days'", [], 0)) == 0:
+		db.exec("ALTER TABLE npc_groups ADD COLUMN starve_days INTEGER NOT NULL DEFAULT 0")
+
 	var ws: Dictionary = db.rows("SELECT * FROM world_state WHERE id = 1")[0]
 	current_tick = ws.current_tick
 	world_seed = ws.world_seed
@@ -224,16 +311,19 @@ func load_from_db(p_db_path: String) -> bool:
 	next_horde_id = ws.next_horde_id
 	initial_zombies = float(ws.initial_zombies)
 	zombies_killed = int(ws.zombies_killed)
+	water_fail_day = int(ws.water_fail_day)
 	rng.state = ws.rng_state
 
 	items.clear()
 	for row in db.rows("SELECT * FROM item_catalog ORDER BY id"):
-		items[int(row.id)] = { "name": row.name, "category": row.category, "weight": float(row.weight), "spoils": int(row.spoils) }
+		items[int(row.id)] = { "name": row.name, "category": row.category, "weight": float(row.weight),
+			"spoils": int(row.spoils), "perish_days": int(row.perish_days) }
 
 	regions.clear()
 	for row in db.rows("SELECT * FROM regions ORDER BY id"):
 		regions[int(row.id)] = { "name": row.name, "kind": row.kind, "cx": float(row.center_x),
-			"cy": float(row.center_y), "radius": float(row.radius), "density": float(row.zombie_density) }
+			"cy": float(row.center_y), "radius": float(row.radius), "density": float(row.zombie_density),
+			"power_fail_day": int(row.power_fail_day) }
 
 	buildings.clear()
 	for row in db.rows("SELECT * FROM buildings ORDER BY id"):
@@ -259,6 +349,7 @@ func load_from_db(p_db_path: String) -> bool:
 			"raid_target_group_id": int(row.raid_target_group_id) if row.raid_target_group_id != null else -1,
 			"action_ticks_left": int(row.action_ticks_left), "next_decision_tick": int(row.next_decision_tick),
 			"trip_start_weight": float(row.trip_start_weight),
+			"starve_days": int(row.starve_days),
 			"inventory": {},
 		}
 	for row in db.rows("SELECT * FROM group_inventory ORDER BY group_id, item_id"):
@@ -313,6 +404,14 @@ func load_from_db(p_db_path: String) -> bool:
 	consumption_seq = int(db.scalar("SELECT COUNT(*) FROM consumption_log", [], 0))
 	pending_consumption.clear()
 
+	db.exec("CREATE TABLE IF NOT EXISTS player_needs (player_id INTEGER PRIMARY KEY, hunger REAL NOT NULL DEFAULT 0, thirst REAL NOT NULL DEFAULT 0, sleep REAL NOT NULL DEFAULT 0, warmth REAL NOT NULL DEFAULT 1, morale REAL NOT NULL DEFAULT 0.7, last_meals TEXT NOT NULL DEFAULT '')")
+	player_needs.clear()
+	for row in db.rows("SELECT * FROM player_needs ORDER BY player_id"):
+		player_needs[int(row.player_id)] = { "hunger": float(row.hunger), "thirst": float(row.thirst),
+			"sleep": float(row.sleep), "warmth": float(row.warmth), "morale": float(row.morale),
+			"last_meals": str(row.last_meals) }
+	player_context.clear()
+
 	log_seq = int(db.scalar("SELECT COUNT(*) FROM event_log", [], 0))
 	pending_log.clear()
 	db.close()
@@ -326,9 +425,9 @@ func flush_to_db() -> bool:
 		return false
 	db.begin()
 
-	db.exec("UPDATE world_state SET current_tick = ?, days_since_outbreak = ?, ingame_datetime = ?, rng_state = ?, next_noise_id = ?, next_horde_id = ?, initial_zombies = ?, zombies_killed = ? WHERE id = 1",
+	db.exec("UPDATE world_state SET current_tick = ?, days_since_outbreak = ?, ingame_datetime = ?, rng_state = ?, next_noise_id = ?, next_horde_id = ?, initial_zombies = ?, zombies_killed = ?, water_fail_day = ? WHERE id = 1",
 		[current_tick, days_since_outbreak, datetime_string(), rng.state, next_noise_id, next_horde_id,
-		initial_zombies, zombies_killed])
+		initial_zombies, zombies_killed, water_fail_day])
 
 	db.exec("UPDATE regions SET zombie_density = 0")
 	for region_id in regions:
@@ -344,12 +443,12 @@ func flush_to_db() -> bool:
 	db.exec("DELETE FROM npc_groups")
 	for group_id in groups:
 		var g: Dictionary = groups[group_id]
-		db.exec("INSERT INTO npc_groups (id, name, archetype, home_region, home_building_id, member_count, aggression, desperation, x, y, state, target_building_id, raid_target_group_id, action_ticks_left, next_decision_tick, trip_start_weight) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+		db.exec("INSERT INTO npc_groups (id, name, archetype, home_region, home_building_id, member_count, aggression, desperation, x, y, state, target_building_id, raid_target_group_id, action_ticks_left, next_decision_tick, trip_start_weight, starve_days) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 			[group_id, g.name, g.archetype, g.home_region, g.home_building_id, g.member_count,
 			g.aggression, g.desperation, g.x, g.y, g.state,
 			null if g.target_building_id < 0 else g.target_building_id,
 			null if g.raid_target_group_id < 0 else g.raid_target_group_id,
-			g.action_ticks_left, g.next_decision_tick, g.trip_start_weight])
+			g.action_ticks_left, g.next_decision_tick, g.trip_start_weight, g.starve_days])
 		for item_id in g.inventory:
 			db.exec("INSERT INTO group_inventory (group_id, item_id, quantity) VALUES (?, ?, ?)",
 				[group_id, item_id, g.inventory[item_id]])
@@ -397,6 +496,12 @@ func flush_to_db() -> bool:
 		db.exec("INSERT INTO consumption_log (id, tick, owner, item_id, quantity, reason) VALUES (?, ?, ?, ?, ?, ?)",
 			[entry.seq, entry.tick, entry.owner, entry.item_id, entry.quantity, entry.reason])
 	pending_consumption.clear()
+
+	db.exec("DELETE FROM player_needs")
+	for player_id in player_needs:
+		var n: Dictionary = player_needs[player_id]
+		db.exec("INSERT INTO player_needs (player_id, hunger, thirst, sleep, warmth, morale, last_meals) VALUES (?, ?, ?, ?, ?, ?, ?)",
+			[player_id, n.hunger, n.thirst, n.sleep, n.warmth, n.morale, n.last_meals])
 
 	for entry in pending_log:
 		db.exec("INSERT INTO event_log (id, tick, event_type, message, data) VALUES (?, ?, ?, ?, ?)",
@@ -470,11 +575,18 @@ func snapshot() -> Dictionary:
 	for ev in noise_events:
 		drifting += ev.drifters
 
+	# M6: powered/water flags for the map overlay — world knowledge, freely
+	# replicated (the decay timeline is nothing like the infection secret).
+	var powered := PackedByteArray()
+	for region_id in regions:
+		powered.append(1 if region_powered(region_id) else 0)
+
 	return {
 		"tick": current_tick, "datetime": datetime_string(),
 		"fullness": fullness, "groups": group_list, "hordes": horde_list, "noises": noise_list,
 		"log": log_tail,
 		"zombies": [snappedf(ambient, 0.1), snappedf(horde_total, 0.1), snappedf(drifting, 0.1)],
+		"powered": powered, "water_on": water_on(),
 	}
 
 
@@ -513,8 +625,11 @@ func container_contents(container_id: int) -> Array:
 ## groups drain, credits the player, logs it. Returns the outcome plus fresh
 ## contents/weight so the caller can update UI atomically.
 func player_take(player_id: int, container_id: int, item_id: int, qty: int) -> Dictionary:
+	# M6: hunger weakness lowers the carry ceiling (host truth via effects).
+	var carry_max: float = float(p("player_carry_weight")) \
+		* float(BodySystem.effects(self, player_id).carry_mult)
 	var result := { "ok": false, "reason": "", "taken": 0, "container_id": container_id,
-		"contents": [], "carry": 0.0, "carry_max": float(p("player_carry_weight")) }
+		"contents": [], "carry": 0.0, "carry_max": carry_max }
 	if not containers.has(container_id):
 		result.reason = "No such container."
 		return result

@@ -17,6 +17,8 @@ var groups: Array = []         # [{id, x, y, members, desperation, state}]
 var hordes: Array = []         # [{id, x, y, size}]
 var noises: Array = []         # [{x, y, magnitude, age}]
 var zombies := [0.0, 0.0, 0.0] # ambient, in hordes, drifting
+var powered: PackedByteArray = PackedByteArray()   # M6: per-region grid status
+var water_on := true                                # M6: municipal water
 var new_log_lines: Array = []  # drained by the console each frame
 var _last_log_seq := 0
 
@@ -51,6 +53,8 @@ func apply_snapshot(data: Dictionary) -> void:
 	for entry in data.noises:
 		noises.append({ "x": entry[0], "y": entry[1], "magnitude": entry[2], "age": entry[3] })
 	zombies = data.zombies
+	powered = data.get("powered", PackedByteArray())
+	water_on = data.get("water_on", true)
 	for entry in data.log:
 		if entry[0] > _last_log_seq:
 			_last_log_seq = entry[0]

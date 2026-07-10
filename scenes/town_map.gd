@@ -58,8 +58,13 @@ func _draw_map() -> void:
 	var scale: float = t[0]
 	var offset: Vector2 = t[1]
 	_canvas.draw_rect(Rect2(Vector2.ZERO, _canvas.size), Color(0.05, 0.06, 0.08, 0.82))
-	for region in view.regions:
+	for i in view.regions.size():
+		var region: Dictionary = view.regions[i]
 		var color := Color(0.5, 0.5, 0.6, 0.08) if region.kind != "rural" else Color(0.4, 0.55, 0.35, 0.05)
+		# M6 powered overlay: live regions glow faintly warm; failed ones sit
+		# cold and dark on the map — the decay timeline made visible.
+		if i < view.powered.size():
+			color = Color(0.85, 0.75, 0.4, 0.1) if view.powered[i] == 1 else Color(0.12, 0.12, 0.2, 0.16)
 		_canvas.draw_circle(offset + Vector2(region.x, region.y) * scale, region.radius * scale, color)
 	for building in view.buildings:
 		var base: Color = BUILDING_COLORS.get(building.type, Color.WHITE)
@@ -72,8 +77,9 @@ func _draw_map() -> void:
 			var own: bool = child.name == str(multiplayer.get_unique_id())
 			_canvas.draw_circle(p, 6.0, Color(0.3, 1.0, 0.4) if own else Color(1.0, 0.6, 0.2))
 			_canvas.draw_arc(p, 9.0, 0, TAU, 20, Color.WHITE, 1.5)
+	var water_note := "" if view.water_on else "   [water is out]"
 	_canvas.draw_string(ThemeDB.fallback_font, Vector2(14, 24),
-		"%s   (click a building to ping it in the world, M to close)" % Net.world_view.datetime,
+		"%s%s   (click a building to ping it in the world, M to close)" % [Net.world_view.datetime, water_note],
 		HORIZONTAL_ALIGNMENT_LEFT, -1, 15, Color.WHITE)
 
 
