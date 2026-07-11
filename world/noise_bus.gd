@@ -30,13 +30,17 @@ func emit_micro(pos: Vector3, radius: float, kind: String, src := -1) -> void:
 
 
 ## Micro + sim-pipeline row + event-log entry (player noise must be visible
-## in the same propagation history the sim writes).
+## in the same propagation history the sim writes). M7: player-caused loud
+## events also register as Director inputs — the only noises a hard
+## horde-redirect may ever target are ones the players actually made.
 func emit_loud(pos: Vector3, micro_radius: float, kind: String, sim_magnitude: float, player_id := 0) -> void:
 	emit_micro(pos, micro_radius, kind)
 	if SimClock.world != null:
 		SimClock.world.emit_noise(pos.x, pos.z, sim_magnitude)
 		SimClock.world.log_event("noise", "%s noise (survivor %d) at (%.0f, %.0f), magnitude %.0f." %
 			[kind.capitalize(), player_id, pos.x, pos.z, sim_magnitude])
+		if player_id > 0:
+			SimClock.world.director_player_noise(player_id, pos.x, pos.z, sim_magnitude)
 
 
 ## Loudest micro-noise audible from `pos`, or empty dict. `exclude_src`

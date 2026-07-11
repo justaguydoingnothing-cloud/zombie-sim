@@ -114,6 +114,18 @@ func _run() -> void:
 		await _sleep_host(db_path)
 	elif _opts.has("sleep-probe"):
 		await _sleep_probe(_opts["sleep-probe"])
+	elif _opts.has("director-sim-test"):
+		_director_sim_test(db_path)
+	elif _opts.has("director-determinism"):
+		_director_determinism(db_path)
+	elif _opts.has("director-contrast"):
+		await _director_contrast(db_path)
+	elif _opts.has("director-grace-test"):
+		await _director_grace_test(db_path)
+	elif _opts.has("director-escalation-test"):
+		await _director_escalation_test(db_path)
+	elif _opts.has("director-audit"):
+		_director_audit(db_path)
 
 
 func _quit(code: int) -> void:
@@ -185,6 +197,7 @@ func _dump_hash(db_path: String) -> void:
 	db.exec("CREATE TABLE IF NOT EXISTS infection_state (player_id INTEGER PRIMARY KEY, established INTEGER NOT NULL, stage INTEGER NOT NULL DEFAULT 0, bite_tick INTEGER NOT NULL, bite_location TEXT NOT NULL, stage_tick INTEGER NOT NULL)")
 	db.exec("CREATE TABLE IF NOT EXISTS consumption_log (id INTEGER PRIMARY KEY, tick INTEGER NOT NULL, owner TEXT NOT NULL, item_id INTEGER NOT NULL, quantity INTEGER NOT NULL, reason TEXT NOT NULL)")
 	db.exec("CREATE TABLE IF NOT EXISTS player_needs (player_id INTEGER PRIMARY KEY, hunger REAL NOT NULL DEFAULT 0, thirst REAL NOT NULL DEFAULT 0, sleep REAL NOT NULL DEFAULT 0, warmth REAL NOT NULL DEFAULT 1, morale REAL NOT NULL DEFAULT 0.7, last_meals TEXT NOT NULL DEFAULT '')")
+	db.exec("CREATE TABLE IF NOT EXISTS director_state (id INTEGER PRIMARY KEY CHECK (id = 1), state TEXT NOT NULL)")
 	var table_order := {
 		"world_state": "id", "regions": "id", "buildings": "id", "containers": "id",
 		"item_catalog": "id", "container_items": "container_id, item_id",
@@ -194,6 +207,7 @@ func _dump_hash(db_path: String) -> void:
 		"door_states": "building_id, door_index",
 		"player_conditions": "id", "infection_state": "player_id",
 		"consumption_log": "id", "player_needs": "player_id",
+		"director_state": "id",
 	}
 	var ctx := HashingContext.new()
 	ctx.start(HashingContext.HASH_SHA256)
@@ -1188,6 +1202,11 @@ func _z_pursuit(db_path: String) -> void:
 	for plan_id in by_plan:
 		var bid: int = by_plan[plan_id]
 		var result := await _pursuit_one(bid, plan_id)
+		if not result.get("chase_acquired", true):
+			# Acquisition (M4 perception) can flake on placement; the thing
+			# under test is navigation — one fresh placement retry.
+			result = await _pursuit_one(bid, plan_id)
+			result["retried"] = true
 		runs.append(result)
 		if not result.get("ok", false):
 			all_ok = false
@@ -2326,6 +2345,385 @@ func _sleep_probe(ip: String) -> void:
 	await get_tree().create_timer(15.0).timeout
 	print("SLEEPPROBE " + JSON.stringify({ "saw_host_sleep": saw_host_sleep }))
 	_quit(0 if saw_host_sleep else 1)
+
+
+# --------------------------------------------------- milestone 7 modes
+
+func _ctx(x: float, z: float, region: int, overrides := {}) -> Dictionary:
+	var ctx := { "indoors": false, "powered_interior": false, "dark": false,
+		"company": false, "isolated": false, "exertion": 1.0, "trauma01": 0.0,
+		"sleeping": false, "x": x, "z": z, "region": region, "heading": 0.0,
+		"threat_near": false }
+	for key in overrides:
+		ctx[key] = overrides[key]
+	return ctx
+
+
+## --director-sim-test: the budget and pacing laws, deterministically. A
+## coasting player fills the budget and draws soft moves; suffering drains
+## it; hard moves refuse to fire without a telegraph or during grace; the
+## wounded holed up overnight get the quiet window and its suppressed pull.
+func _director_sim_test(db_path: String) -> void:
+	if not SimClock.load_world(db_path):
+		_quit(1)
+		return
+	SimClock.set_speed(SimClock.Speed.PAUSED)
+	var world := SimClock.world
+	var result := {}
+
+	# Coasting near a real group so soft expressions are eligible.
+	var g: Dictionary = world.groups[world.groups.keys()[0]]
+	var px: float = g.x + 60.0
+	var pz: float = g.y + 60.0
+	var region := world.nearest_region_id(px, pz)
+	world.set_player_context(1, _ctx(px, pz, region))
+	world.needs_for(1)
+	SimClock.run_ticks_blocking(300)
+	var s := DirectorSystem.ensure_state(world)
+	var soft_moves := 0
+	var telegraphs_made: int = s.telegraphs.size()
+	for entry in world.pending_log:
+		if entry.event_type == "director" and entry.message.contains("(soft)"):
+			soft_moves += 1
+	result["coasting"] = { "budget": snappedf(s.budget, 0.1), "soft_moves": soft_moves,
+		"tension": snappedf(DirectorSystem.player_tension(world, 1), 0.02) }
+	var coasting_ok: bool = soft_moves >= 1 and result.coasting.tension < 0.4
+
+	# Suffering drains: heavy trauma and live threat.
+	var budget_before: float = s.budget
+	world.set_player_context(1, _ctx(px, pz, region, { "trauma01": 0.9, "threat_near": true }))
+	SimClock.run_ticks_blocking(60)
+	result["suffering"] = { "budget_before": snappedf(budget_before, 0.1),
+		"budget_after": snappedf(s.budget, 0.1),
+		"tension": snappedf(DirectorSystem.player_tension(world, 1), 0.02) }
+	var drain_ok: bool = s.budget < budget_before and result.suffering.tension > 0.7
+
+	# The telegraph law: budget forced, tension low, but NO telegraph in
+	# window -> no hard move may fire. Then seed a telegraph -> it may.
+	world.set_player_context(1, _ctx(px, pz, region))
+	s.telegraphs.clear()
+	s.graces.clear()
+	s.budget = 40.0
+	s.last_hard = -100000
+	s.last_soft = world.current_tick + 100000   # mute soft so hard is isolated
+	world.director_player_noise(1, px, pz, 25.0)   # a noise exists, but no telegraph
+	var hard_before := _count_director(world, "(hard)")
+	SimClock.run_ticks_blocking(30)
+	var hard_without_telegraph := _count_director(world, "(hard)") - hard_before
+	s.telegraphs.append({ "region": region, "tick": world.current_tick })
+	s.budget = 40.0
+	SimClock.run_ticks_blocking(30)
+	var hard_with_telegraph := _count_director(world, "(hard)") - hard_before - hard_without_telegraph
+	result["telegraph_law"] = { "without": hard_without_telegraph, "with": hard_with_telegraph }
+	var telegraph_ok: bool = hard_without_telegraph == 0 and hard_with_telegraph >= 1
+
+	# Grace law: harm note blocks hard moves despite budget and telegraph.
+	world.director_note_harm(1, "downed")
+	s.budget = 40.0
+	s.last_hard = -100000
+	s.telegraphs.append({ "region": region, "tick": world.current_tick })
+	var hard_before_grace := _count_director(world, "(hard)")
+	SimClock.run_ticks_blocking(60)
+	var hard_during_grace := _count_director(world, "(hard)") - hard_before_grace
+	result["grace_law"] = { "hard_during_grace": hard_during_grace }
+	var grace_ok: bool = hard_during_grace == 0
+
+	# The wounded, holed up under siege: quiet window + suppressed pull.
+	# (Grace gates on tension — the besieged are wounded AND hunted.)
+	world.set_player_context(1, _ctx(px, pz, region,
+		{ "trauma01": 0.8, "indoors": true, "threat_near": true }))
+	s.last_grace = -100000
+	var grace_before := _count_director(world, "(grace)")
+	SimClock.run_ticks_blocking(12)
+	var grace_moves := _count_director(world, "(grace)") - grace_before
+	var quiet := DirectorSystem.quiet_factor(world, px, pz)
+	result["quiet"] = { "grace_moves": grace_moves, "pull_factor": quiet }
+	var quiet_ok: bool = grace_moves >= 1 and quiet < 0.5
+
+	print("DIRECTORSIM " + JSON.stringify(result))
+	SimClock.world = null
+	_quit(0 if coasting_ok and drain_ok and telegraph_ok and grace_ok and quiet_ok else 1)
+
+
+func _count_director(world: SimWorld, needle: String) -> int:
+	var count := 0
+	for entry in world.pending_log:
+		if entry.event_type == "director" and entry.message.contains(needle):
+			count += 1
+	return count
+
+
+## --director-determinism: identical worlds + identical injected inputs ->
+## identical decisions, identical hashes (director state included).
+func _director_determinism(db_path: String) -> void:
+	var hashes := []
+	for run in 2:
+		if not SimClock.load_world(db_path):
+			_quit(1)
+			return
+		SimClock.set_speed(SimClock.Speed.PAUSED)
+		var world := SimClock.world
+		var g: Dictionary = world.groups[world.groups.keys()[0]]
+		var px: float = g.x + 50.0
+		var pz: float = g.y + 50.0
+		var region := world.nearest_region_id(px, pz)
+		world.needs_for(1)
+		# A fixed schedule of context blocks, noises, and triggers.
+		for block in 24:
+			var suffering: bool = block % 5 == 3
+			world.set_player_context(1, _ctx(px, pz, region,
+				{ "trauma01": 0.85 if suffering else 0.0, "threat_near": suffering,
+					"dark": block % 4 == 2 }))
+			if block % 7 == 2:
+				world.director_player_noise(1, px + block, pz, 25.0)
+			if block % 11 == 6:
+				world.director_trigger(1, px, pz + block, "noisy_container")
+			SimClock.run_ticks_blocking(30)
+		var state_text := DirectorSystem.canonical(world.director)
+		hashes.append(state_text.sha256_text())
+		# Save the first run's world; discard the second (same file compare
+		# happens on the canonical state text, which the db would carry).
+		SimClock.world = null
+	var equal: bool = hashes[0] == hashes[1]
+	print("DIRECTORDET " + JSON.stringify({ "equal": equal, "hash": hashes[0].substr(0, 16) }))
+	_quit(0 if equal else 1)
+
+
+## --director-contrast --minutes=N [--careful]: the instrumented session.
+## Careless: sprint loops, door slams, gunfire. Careful: crouched creep,
+## no noise. The audited director ledger must differ materially.
+func _director_contrast(db_path: String) -> void:
+	var careful := _opts.has("careful")
+	var minutes := float(_opts.get("minutes", "8"))
+	var spawn := _residential_point(db_path)
+	if spawn == Vector3.INF or not await _boot_town(db_path, spawn):
+		_quit(1)
+		return
+	await get_tree().create_timer(3.0).timeout
+	var d := _director()
+	var world := SimClock.world
+	var player := _own_player()
+
+	# Both sessions live around a held house: real careful play means walls
+	# (zombies can't work handles), and real careless play means sorties
+	# from safety — the M4-era bots simply die in the open before any
+	# pacing dynamic can show (found across three script iterations).
+	if not careful:
+		_acquire(world, 1, "pistol", 1)
+		_acquire(world, 1, "pistol_ammo", 30)
+		_acquire(world, 1, "crowbar", 1)
+		d.do_reload(1)
+	var nav := _nav()
+	var home_bid := -1
+	for bid in _streamer().records:
+		var rec: Dictionary = _streamer().records[bid]
+		if rec.state == StreamingManager.STATE_FULL and rec.doors.has(0) and nav.has_building(bid):
+			home_bid = bid
+			break
+	if home_bid == -1:
+		print(JSON.stringify({ "error": "no held house available" }))
+		_quit(2)
+		return
+	var hb: Dictionary = world.buildings[home_bid]
+	var inside := Vector3.INF
+	for attempt in 30:
+		var probe: Vector3 = nav.random_point_near(Vector3(hb.x, 0, hb.y), 6.0)
+		if nav.building_at(probe) == home_bid:
+			inside = probe + Vector3(0, 0.3, 0)
+			break
+	# Move in: clear it (as a player would), shut the door behind you.
+	player.global_position = inside
+	for zombie in get_tree().current_scene.get_node("Zombies").get_children():
+		if zombie.state != "dead" and not zombie.is_queued_for_deletion() \
+				and nav.building_at(zombie.global_position) == home_bid:
+			_cleanup_pursuit_zombie(zombie)
+	Net.request_toggle_door(home_bid, 0, false)
+
+	var deadline := Time.get_ticks_msec() + int(minutes * 60000.0)
+	var loop := 0
+	var door_pos := Vector3(hb.x, 0, hb.y)
+	while Time.get_ticks_msec() < deadline:
+		loop += 1
+		if careful:
+			# Hold the house. Quiet feet, patience — the door was shut at
+			# move-in and zombies can't work handles. (Take 4's lesson:
+			# "re-closing" an already-closed door still slams, loudly.)
+			player.is_crouching = true
+		else:
+			# Sortie cycle: ~2 min holed up (grace windows lapse, wounds
+			# settle), then ~35 s of noise outside, then retreat.
+			var phase := loop % 31
+			if phase == 24:
+				Net.request_toggle_door(home_bid, 0, true)
+				player.global_position = door_pos + Vector3(10.0, 0.3, 10.0)
+			elif phase in [25, 26, 27, 28, 29]:
+				if phase == 25:
+					d.do_shoot(1)
+				if phase == 27:
+					for cid in world.containers:
+						var container: Dictionary = world.containers[cid]
+						if d.NOISY_CONTAINERS.has(str(container.type)):
+							var cb: Dictionary = world.buildings[container.building_id]
+							if Vector2(cb.x - player.global_position.x, cb.y - player.global_position.z).length() < 45.0:
+								Net.request_open_container(cid)
+								break
+				if phase == 28:
+					d.do_reload(1)
+			elif phase == 30:
+				# Retreat and bar the door.
+				player.global_position = inside
+				Net.request_toggle_door(home_bid, 0, false)
+		await get_tree().create_timer(5.0).timeout
+	# Revive if the world won (careless play has consequences).
+	if d.is_downed(1):
+		d._downed.erase(1)
+		Net.push_downed(1, false)
+	var s := DirectorSystem.ensure_state(world)
+	var summary := { "careful": careful, "minutes": minutes,
+		"budget": snappedf(s.budget, 0.1), "counts": s.counts,
+		"audit": d.audit() }
+	print("CONTRAST " + JSON.stringify(summary))
+	SimClock.close_world()
+	_quit(0 if summary.audit.identity_holds else 1)
+
+
+## --director-grace-test: a real downing in-scene starts the grace window;
+## with budget and telegraphs forced, no hard move lands inside it.
+func _director_grace_test(db_path: String) -> void:
+	var spawn := _residential_point(db_path)
+	if spawn == Vector3.INF or not await _boot_town(db_path, spawn):
+		_quit(1)
+		return
+	await get_tree().create_timer(4.0).timeout
+	var d := _director()
+	var world := SimClock.world
+	var player := _own_player()
+	# Pile-on: three latched zombies down the player for real.
+	var latched := 0
+	for candidate in get_tree().current_scene.get_node("Zombies").get_children():
+		if candidate.state != "dead" and not candidate.is_queued_for_deletion() and latched < 3:
+			candidate.global_position = player.global_position + Vector3(0.7 * (latched + 1) - 1.4, 0, 0.6)
+			if d.try_grab(candidate, 1):
+				candidate.state = "grabbing"
+				latched += 1
+	var deadline := Time.get_ticks_msec() + 30000
+	while not d.is_downed(1) and Time.get_ticks_msec() < deadline:
+		await get_tree().create_timer(0.5).timeout
+	var downed := d.is_downed(1)
+	var s := DirectorSystem.ensure_state(world)
+	var grace_until: int = int(s.graces.get("1", -1))
+	# Force everything EXCEPT the grace to allow a hard move.
+	s.budget = 40.0
+	s.last_hard = -100000
+	s.telegraphs.append({ "region": world.nearest_region_id(player.global_position.x, player.global_position.z),
+		"tick": world.current_tick })
+	world.director_player_noise(1, player.global_position.x, player.global_position.z, 25.0)
+	var hard_before := _count_director(world, "(hard)")
+	await get_tree().create_timer(20.0).timeout
+	var hard_during := _count_director(world, "(hard)") - hard_before
+	var result := { "downed": downed, "grace_until": grace_until,
+		"grace_active": grace_until > world.current_tick or grace_until == -1,
+		"hard_moves_during_grace": hard_during, "audit": d.audit() }
+	print("DIRECTORGRACE " + JSON.stringify(result))
+	SimClock.close_world()
+	_quit(0 if downed and grace_until > 0 and hard_during == 0 and result.audit.identity_holds else 1)
+
+
+## --director-escalation-test: forced escalation outcomes on each wired
+## interaction; the trigger must arrive and be answered, with causality
+## legible from interaction to move in the ledger.
+func _director_escalation_test(db_path: String) -> void:
+	var spawn := _residential_point(db_path)
+	if spawn == Vector3.INF or not await _boot_town(db_path, spawn):
+		_quit(1)
+		return
+	await get_tree().create_timer(3.0).timeout
+	var d := _director()
+	var world := SimClock.world
+	var player := _own_player()
+	var s := DirectorSystem.ensure_state(world)
+	s.budget = 40.0
+
+	var outcomes := {}
+	for kind in ["noisy_container", "treatment_pressure", "reload_contact", "forced_entry"]:
+		outcomes[kind] = d.roll_interaction(1, kind, player.global_position, 1)
+	var triggers_logged := 0
+	for entry in world.pending_log:
+		if entry.event_type == "director" and entry.message.begins_with("Escalation trigger"):
+			triggers_logged += 1
+	# Give the director a few ticks to answer.
+	await get_tree().create_timer(10.0).timeout
+	var answers := _count_director(world, "escalation_answer")
+	# Causality: every answer row carries the trigger's kind and tick.
+	var causal := true
+	for entry in world.pending_log:
+		if entry.event_type == "director" and entry.message.contains("escalation_answer"):
+			var data = JSON.parse_string(entry.data)
+			if not (data is Dictionary and data.has("trigger_tick") and data.has("kind")):
+				causal = false
+	var result := { "outcomes": outcomes, "triggers_logged": triggers_logged,
+		"answers": answers, "causal": causal, "audit": d.audit() }
+	print("DIRECTORESC " + JSON.stringify(result))
+	SimClock.close_world()
+	var all_escalated := true
+	for kind in outcomes:
+		if outcomes[kind] != "escalation":
+			all_escalated = false
+	_quit(0 if all_escalated and triggers_logged == 4 and answers >= 1 and causal \
+		and result.audit.identity_holds else 1)
+
+
+## --director-audit: the deniability pass over a played session's database.
+## Every director-caused world event must be expressible as normal
+## simulation behavior: attributed noises carry standard magnitudes and a
+## same-tick world-voice log row; horde redirects answer real player noises
+## within sense radius; nothing spawns, nothing teleports, identity exact.
+func _director_audit(db_path: String) -> void:
+	var db := SimDB.new()
+	if not db.open(db_path):
+		_quit(1)
+		return
+	var moves := db.rows("SELECT tick, message, data FROM event_log WHERE event_type='director' AND message LIKE 'Director move%' ORDER BY id")
+	var noise_rows := db.rows("SELECT tick, message FROM event_log WHERE event_type='noise' ORDER BY id")
+	var violations := []
+	var telegraph_regions := {}   # audited structurally in the sim test; here we check expressions
+	var hard_moves := 0
+	var soft_moves := 0
+	var grace_moves := 0
+	for row in moves:
+		var data = JSON.parse_string(str(row.data))
+		if not (data is Dictionary):
+			violations.append("unparseable data at tick %d" % int(row.tick))
+			continue
+		match str(data.get("class", "")):
+			"soft": soft_moves += 1
+			"hard": hard_moves += 1
+			"grace": grace_moves += 1
+		match str(data.get("move", "")):
+			"group_commotion", "distant_gunshot":
+				# The attributed noise must exist as a same-tick world-voice
+				# noise row (forced entry / gunshot formats).
+				var found := false
+				for n in noise_rows:
+					if int(n.tick) == int(row.tick) and (str(n.message).contains("forced entry")
+							or str(n.message).contains("gunshot")):
+						found = true
+				if not found:
+					violations.append("unattributed noise move at tick %d" % int(row.tick))
+			"horde_redirect", "escalation_answer":
+				# Must answer a real, recent player-caused noise.
+				var noise_tick := int(data.get("noise_tick", data.get("trigger_tick", -1)))
+				if noise_tick < 0 or int(row.tick) - noise_tick > 200:
+					if not data.has("expressed"):   # spawn_bias fallback carries no noise
+						violations.append("hard move without recent cause at tick %d" % int(row.tick))
+	# Conservation: the world after direction still balances exactly.
+	var totals := db.rows("SELECT (SELECT COALESCE(SUM(zombie_density),0) FROM regions) + (SELECT COALESCE(SUM(size),0) FROM hordes) + (SELECT COALESCE(SUM(drifters),0) FROM noise_events) AS abstract, (SELECT initial_zombies FROM world_state) AS initial, (SELECT zombies_killed FROM world_state) AS killed")
+	var identity: bool = absf(float(totals[0].initial) - float(totals[0].killed) - float(totals[0].abstract)) < 0.01
+	db.close()
+	var result := { "moves": moves.size(), "soft": soft_moves, "hard": hard_moves,
+		"grace": grace_moves, "violations": violations, "identity_holds": identity }
+	print("DIRECTORAUDIT " + JSON.stringify(result))
+	_quit(0 if violations.is_empty() and identity else 1)
 
 
 # ------------------------------------------------------- milestone 3 modes

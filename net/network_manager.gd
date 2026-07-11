@@ -336,6 +336,8 @@ func request_open_container(container_id: int) -> void:
 	if is_authority():
 		if SimClock.world == null:
 			return
+		if _director() != null:
+			_director().on_container_opened(1, container_id)
 		loot_opened.emit(container_id, container_label(container_id),
 			SimClock.world.container_contents(container_id),
 			SimClock.world.player_carry_weight(1), float(SimClock.world.p("player_carry_weight")))
@@ -375,15 +377,19 @@ func _has_pistol(player_id: int) -> bool:
 ## to peers whose copy of that building is assembly-ready.
 func request_toggle_door(building_id: int, door_index: int, open: bool) -> void:
 	if is_authority():
-		_set_door(building_id, door_index, open)
+		_set_door(building_id, door_index, open, 1)
 	else:
 		_rpc_request_door.rpc_id(1, building_id, door_index, open)
 
 
-func _set_door(building_id: int, door_index: int, open: bool) -> void:
+func _set_door(building_id: int, door_index: int, open: bool, opener_peer := 1) -> void:
 	if SimClock.world == null:
 		return
 	SimClock.world.set_door_state(building_id, door_index, open)
+	# Forced entry (M7): opening a barricaded building's door is a risky
+	# interaction — the director rolls it where scenario truth is known.
+	if open and _director() != null:
+		_director().on_door_opened(opener_peer, building_id)
 	door_toggled.emit(building_id, door_index, open)
 	for peer in multiplayer.get_peers():
 		var ready: bool = peer_building_ready.get(peer, {}).has(building_id) \
@@ -400,6 +406,8 @@ func _rpc_request_open(container_id: int) -> void:
 	if SimClock.world.containers.has(container_id) \
 			and not _sender_in_range_of_building(sender, SimClock.world.containers[container_id].building_id):
 		return
+	if _director() != null:
+		_director().on_container_opened(sender, container_id)
 	_rpc_receive_open.rpc_id(sender, container_id,
 		SimClock.world.container_contents(container_id),
 		SimClock.world.player_carry_weight(player_id_for(sender)),
@@ -437,7 +445,7 @@ func _rpc_receive_take(result: Dictionary) -> void:
 @rpc("any_peer", "call_remote", "reliable")
 func _rpc_request_door(building_id: int, door_index: int, open: bool) -> void:
 	if is_authority() and _sender_in_range_of_building(multiplayer.get_remote_sender_id(), building_id):
-		_set_door(building_id, door_index, open)
+		_set_door(building_id, door_index, open, multiplayer.get_remote_sender_id())
 
 
 @rpc("authority", "call_remote", "reliable")

@@ -53,8 +53,42 @@ var consumption_seq := 0       # total ledger rows ever (db rows + pending)
 # when absent so headless runs stay deterministic. water_fail_day and the
 # regions' power_fail_day make powered/water-on pure functions of the day.
 var player_needs := {}         # player_id -> {hunger, thirst, sleep, warmth, morale, last_meals}
-var player_context := {}       # player_id -> {indoors, powered_interior, dark, company, isolated, exertion, trauma01, sleeping} (transient)
+var player_context := {}       # player_id -> {indoors, powered_interior, dark, company, isolated, exertion, trauma01, sleeping, x, z, region, heading, threat_near} (transient)
 var water_fail_day := 21
+
+# Milestone 7: the Director. `director` is persisted pacing state (canonical
+# JSON row, part of the determinism hash). Inputs are TRANSIENT external
+# signals from the scene (player noises for horde-redirect eligibility,
+# escalation triggers, harm notes land directly in state); the outbox is
+# the sim->scene channel whose orders the scene expresses as ordinary
+# stimuli. Director event rows are host-only forensics like body/infection.
+var director := {}             # persisted; see DirectorSystem.STATE_DEFAULTS
+var director_inputs := { "player_noises": [], "triggers": [] }   # transient
+var director_outbox: Array = []                                  # transient
+
+
+## External input: a player-caused loud event (scene reports it, exactly as
+## footstep noise already flows host-side). Feeds horde-redirect eligibility.
+func director_player_noise(player_id: int, x: float, y: float, magnitude: float) -> void:
+	director_inputs.player_noises.append({ "pid": player_id, "x": x, "y": y,
+		"mag": magnitude, "tick": current_tick })
+
+
+## External input: an escalation-tier outcome (the PbtA miss made real).
+func director_trigger(player_id: int, x: float, y: float, kind: String) -> void:
+	director_inputs.triggers.append({ "pid": player_id, "x": x, "y": y,
+		"kind": kind, "tick": current_tick })
+	log_event("director", "Escalation trigger: %s (survivor %d)." % [kind, player_id],
+		{ "player": player_id, "kind": kind, "at": [snappedf(x, 1), snappedf(y, 1)] })
+
+
+## External input: a downing or major wound starts the mandatory grace
+## window — no hard moves against this player until it lapses.
+func director_note_harm(player_id: int, kind: String) -> void:
+	var s := DirectorSystem.ensure_state(self)
+	s.graces[str(player_id)] = current_tick + int(p("director_grace_ticks"))
+	log_event("director", "Grace window: %s (survivor %d)." % [kind, player_id],
+		{ "player": player_id, "kind": kind, "until": s.graces[str(player_id)] })
 
 var pending_log: Array = []    # event rows not yet flushed: {tick, event_type, message, data}
 var log_seq := 0               # total events ever logged (db rows + pending)
@@ -80,6 +114,7 @@ func advance_tick() -> void:
 	_noise.tick(self)
 	_hordes.tick(self)
 	NeedsSystem.tick(self)
+	DirectorSystem.tick(self)
 	if current_tick % TICKS_PER_DAY == 0:
 		days_since_outbreak += 1
 		# Order matters: groups eat first, so the desperation update reads
@@ -412,6 +447,15 @@ func load_from_db(p_db_path: String) -> bool:
 			"last_meals": str(row.last_meals) }
 	player_context.clear()
 
+	db.exec("CREATE TABLE IF NOT EXISTS director_state (id INTEGER PRIMARY KEY CHECK (id = 1), state TEXT NOT NULL)")
+	director = {}
+	for row in db.rows("SELECT state FROM director_state WHERE id = 1"):
+		var parsed = JSON.parse_string(str(row.state))
+		if parsed is Dictionary:
+			director = parsed
+	director_inputs = { "player_noises": [], "triggers": [] }
+	director_outbox = []
+
 	log_seq = int(db.scalar("SELECT COUNT(*) FROM event_log", [], 0))
 	pending_log.clear()
 	db.close()
@@ -503,6 +547,11 @@ func flush_to_db() -> bool:
 		db.exec("INSERT INTO player_needs (player_id, hunger, thirst, sleep, warmth, morale, last_meals) VALUES (?, ?, ?, ?, ?, ?, ?)",
 			[player_id, n.hunger, n.thirst, n.sleep, n.warmth, n.morale, n.last_meals])
 
+	db.exec("DELETE FROM director_state")
+	if not director.is_empty():
+		db.exec("INSERT INTO director_state (id, state) VALUES (1, ?)",
+			[DirectorSystem.canonical(director)])
+
 	for entry in pending_log:
 		db.exec("INSERT INTO event_log (id, tick, event_type, message, data) VALUES (?, ?, ?, ?, ?)",
 			[entry.seq, entry.tick, entry.event_type, entry.message, entry.data])
@@ -553,13 +602,14 @@ func snapshot() -> Dictionary:
 	for ev in noise_events:
 		noise_list.append([snappedf(ev.x, 0.1), snappedf(ev.y, 0.1), snappedf(ev.magnitude, 0.1), current_tick - ev.tick_created])
 
-	# SECRECY LAW: body and infection rows are host-only forensics. They must
-	# never ride the replicated log tail — a bitten player's own client would
-	# otherwise read its establishment roll straight off the wire.
+	# SECRECY LAW: body, infection, and director rows are host-only
+	# forensics. They must never ride the replicated log tail — a bitten
+	# player would read its establishment roll, and the Director's whole
+	# deniability rests on its ledger staying off the wire.
 	var log_tail := []
 	var start: int = maxi(0, pending_log.size() - 12)
 	for i in range(start, pending_log.size()):
-		if pending_log[i].event_type == "body" or pending_log[i].event_type == "infection":
+		if pending_log[i].event_type in ["body", "infection", "director"]:
 			continue
 		log_tail.append([pending_log[i].seq, pending_log[i].message])
 		if log_tail.size() >= 6:

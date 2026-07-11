@@ -200,6 +200,16 @@ CREATE TABLE IF NOT EXISTS consumption_log (
     reason   TEXT    NOT NULL
 );
 
+-- Director state (Milestone 7). One canonical-JSON row of pacing state:
+-- budget, per-player safety recency and grace windows, active telegraphs,
+-- pressures, scavenge biases, and quiet windows. Host-only like the body
+-- tables; part of the determinism hash. Director event-log rows (type
+-- 'director') are its audit ledger and never ride the replicated tail.
+CREATE TABLE IF NOT EXISTS director_state (
+    id    INTEGER PRIMARY KEY CHECK (id = 1),
+    state TEXT NOT NULL
+);
+
 -- Player needs (Milestone 6). Host-only body state like conditions: values
 -- 0..1 (deficits grow toward 1 for hunger/thirst/sleep; warmth and morale
 -- are reserves falling toward 0). Progressed by advance_tick on the

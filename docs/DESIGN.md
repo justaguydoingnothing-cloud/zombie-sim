@@ -847,3 +847,167 @@ pipeline needs NO new state — it needs a taste function over state M6
 already maintains. The one thing it may want added: a per-player "safety
 recency" (time since last combat/injury), which the trauma decay clock
 already approximates.
+
+# Milestone 7: The Director
+
+## THE DIRECTOR'S ONE LAW (nudge, never script)
+
+The Director (sim/director_system.gd, ticking inside advance_tick on
+world.rng) is a pacing intelligence with tabletop-GM DNA: it reads tension
+and makes AUTHORED moves from a defined list, and every move is an input
+the simulation already understands. It holds no private channel to any
+zombie or NPC. Its expressions, exhaustively:
+
+- A noise into the M1 pipeline, attributed to a REAL entity at its REAL
+  position, in the existing log voice (a group mid-errand forcing entry, a
+  desperate group's far-off gunshot).
+- A horde's stimulus target set ONLY to a noise the players actually made
+  (within the horde's normal sense radius; player noises register as
+  Director inputs when the scene reports them, exactly as footstep noise
+  already flows).
+- A scavenger group's target-selection weighting — the same weighted-random
+  pick with a thumb on the scale, bending routes toward a district (x1.6)
+  or leaving local stocks alone (x0.35, the world's generosity).
+- Raid TIMING and TARGET among the already-qualified (desperation >=
+  threshold; eligibility is never bypassed).
+- Spawn-placement weighting at the scene layer (the embodiment ring was
+  rolling a random angle anyway; a bias leans it toward the player's
+  travel heading) and a distant horde vocalization as an ordinary
+  micro-noise from the horde's real position.
+- Quiet windows: noise-pull damping (x0.2) around the badly hurt and a
+  halved ambient allotment — grace through the same pipeline as pressure.
+
+Conservation is untouched by construction: the Director never spawns,
+never teleports, never touches a count. Its ledger is event-log rows
+(type "director", with move/class/cost/budget arithmetic in the data
+payload) — host-only forensics, filtered from the replicated tail like
+body and infection rows, essential for tuning and audited by acceptance.
+
+ONE MOVE FROM THE BRIEF DIDN'T NEED TO EXIST: "ambient density drifting
+toward a region" is what the audible soft moves already do (noise pull IS
+the drift mechanism), so it rides group_commotion/distant_gunshot rather
+than existing as a separate, harder-to-attribute expression. Recorded as
+a simplification, not a gap.
+
+DESIGN GAP (reported, not bypassed): a "grid-region failure window
+shifting within its seeded bounds" was listed as an allowed input, but
+power_fail_day is generated state the sim treats as immutable truth —
+shifting it post-hoc would be indistinguishable from save tampering and
+adds a second source of infrastructure authority. Not implemented;
+flagged for the design channel (if wanted, worldgen should seed a WINDOW
+and the Director pick within it at failure time).
+
+## Tension, the budget, and the pacing laws
+
+Per-player tension (0..1, cheap reads): 0.45 x decay of the SAFETY
+RECENCY clock (ticks since genuine threat proximity — now first-class,
+persisted, per M6's note), 0.30 x trauma, wounds and fever, needs
+pressure and despair, darkness, sleep exposure. Group read = mean +
+spread (one drowning player in a safe group is its own situation).
+
+The budget: coasting fills it (1.4 x shortfall below 0.6 tension per
+6-tick director beat), suffering drains it (2.2 x excess above 0.7), cap
+40. Soft moves cost 6, hard 22, escalation answers up to 10 (earned
+consequences spend what's there but are never budget-blocked — the
+fumble already paid), grace 0 —
+pressure is EARNED BY SAFETY, mechanically.
+
+Pacing as law, verified structurally in acceptance:
+- TELEGRAPH LAW: hard moves require an audible telegraph in the same
+  region within 150 ticks. Route bends and cache gifts are pressure, not
+  telegraphs — only things the players could HEAR count.
+- GRACE LAW: any downing or bite writes a 180-tick no-hard-moves window
+  for that player, honored even with a full budget and fresh telegraphs.
+- CEILING: one active hard pressure per player (120 ticks each).
+- Cadence: soft >= 120 ticks apart, hard >= 300, grace considerations 240.
+- Player escalations (below) are their own telegraph — an answered fumble
+  is the most earned pressure there is.
+
+RESTRAINT AS TUNING TARGET: the M1-M6 world generates unprompted drama
+(the acceptance bot got mauled by ordinary ambients before the Director
+ever spent a point). The Director's failure mode is over-direction; its
+job is punctuation. Budget rates put a soft move every ~2-4 coasting
+minutes and a hard move rarer than once in five.
+
+## The escalation tier (the PbtA miss, wired)
+
+Risky interactions now roll hidden d20s host-side (the M5 style):
+success (nothing), success-with-cost (a clatter — micro + sim noise,
+an impression), or escalation (the clatter PLUS a Director trigger).
+Rates: escalation at roll <= 3, cost at <= 8 — and the M6 roll penalty
+(exhaustion, despair) subtracts from the roll, so the frayed fumble more,
+which is exactly fair. Wired interactions, documented as mandated:
+
+1. Opening NOISY CONTAINER types: garage boxes, display cases, shelves
+   (rate-limited to one roll per player per 4 s so shelf-diving isn't a
+   slot machine).
+2. TREATMENT UNDER PRESSURE: completing any treatment with the dead
+   within 15 m.
+3. RELOADING IN CONTACT: within 10 m; a fumble also adds a second to the
+   reload.
+4. FORCED ENTRY: opening a barricaded-scenario building's door (host
+   rolls where it holds the scenario truth — its own assembly bubble).
+
+An escalation trigger hands the Director context (player, position,
+kind); the answer is a horde retarget onto the fumble's noise or a spawn
+lean, costed, graced, and ceilinged like any hard move, with causality
+legible in the ledger from interaction row to move row.
+
+## Deniability, determinism, emergence
+
+The fingerprint target: a player reviewing a session attributes
+everything to the world. The acceptance audit walks every director row
+and verifies its expression class: attributed noises carry standard
+magnitudes and a same-tick world-voice noise row; horde redirects
+reference a real, recent player noise; nothing spawns or teleports;
+conservation identity exact. Determinism: identical worlds + identical
+injected inputs = identical decisions and identical canonical state
+(director_state, one key-sorted JSON row, part of the hash — whole
+floats serialize as ints so JSON round-trips can't wobble it). With no
+players present the Director consumes nothing and does nothing — the
+30-day story runs land in the M6 bands with zero director rows. It
+directs at players, not at the world.
+
+## Field tuning: what the contrast sessions taught
+
+Five script iterations to get an auditable contrast, each a real finding:
+
+1. "Careful play" means WALLS, not walking slowly. Bots creeping in the
+   open die in minutes; a held house with a shut door is the only
+   coasting that exists at these densities (zombies can't work handles).
+2. GENUINE threat only: safety recency originally reset on any zombie
+   within 14 m — an oblivious wanderer is scenery. Now: contact range or
+   an actual chase targeting you.
+3. Re-"closing" an already-closed door still slams (door noise has no
+   state check) — the careful session besieged itself for a take. Test
+   bug, but noted: a future polish pass may want toggle-noise only on
+   actual state change.
+4. Careless play cannot earn DIRECTED hard pressure at current densities:
+   its organic consequences saturate first (embodied cap pinned, waves
+   that never fully recede), and its fumbles arrive inside post-wound
+   grace windows, where the mercy law absorbs them. The careless ledger
+   is noise counts, escalation triggers, grace windows, and quiet_night
+   GRACE moves — the Director's authored output under carelessness is
+   mercy, and that is the design reading itself back correctly.
+5. The final contrast signature: careful = clean budget accumulation and
+   soft telegraphs only; careless = two orders of magnitude more noise,
+   organic escalation triggers, grace windows, and the valley moves. The
+   hard-move machinery (telegraph law, horde redirects, causality) is
+   proven by the deterministic sim tests; the field sessions prove
+   restraint under saturation — the failure mode the mandate warned
+   about (over-direction) is tuned out by construction.
+
+## What M8 (the base) will want
+
+A defended, player-owned structure gives the Director what it has never
+had: a fixed dramatic anchor. It will want (1) base pressure as a move
+family — probing hordes expressed through the same noise/stimulus
+pipeline against a KNOWN address, telegraphed by scratching and distant
+mass vocals; (2) siege pacing — the budget model extended with a
+long-period oscillation so quiet days buy loud nights; (3) grace tied to
+fortification state (a breached wall is the world's telegraph, not the
+Director's); and (4) the safety-recency clock generalized to a
+place-recency — how long since the BASE last felt threat — which is the
+natural seed of "the town notices where you live". None of this needs
+new expression channels; it needs base state the Director can read,
+which M8 will be building anyway.

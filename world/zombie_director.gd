@@ -146,6 +146,7 @@ func _process(delta: float) -> void:
 	_tick_corpses(delta)
 	_tick_body(delta)
 	_tick_firearms(delta)
+	_drain_director_outbox()
 
 	_tick_timer -= delta
 	if _tick_timer <= 0.0:
@@ -203,14 +204,21 @@ func _embodiment_tick() -> void:
 
 	# Ambient embodiment: per-player allotment drawn from the player's region,
 	# spawned on a ring outside min distance and out of view; a seeded
-	# fraction spawns inside fully-assembled buildings.
+	# fraction spawns inside fully-assembled buildings. M7: a Director quiet
+	# order halves the allotment; a spawn-bias order weights ring placement
+	# toward a bearing (placement was random anyway — same dice, new lean).
+	var now_s := Time.get_ticks_msec() / 1000.0
 	for body in players_node.get_children():
 		if body.get("is_downed") == true:
 			continue
+		var peer := int(str(body.name))
 		var ppos: Vector3 = body.global_position
 		var region_id := world.nearest_region_id(ppos.x, ppos.z)
 		var nearby := _embodied_near(ppos, dissolve_r, "region")
-		var want: int = mini(int(p("embody_ambient_per_player")) - nearby, cap - alive)
+		var allotment: int = int(p("embody_ambient_per_player"))
+		if now_s < _quiet_until:
+			allotment = allotment / 2
+		var want: int = mini(allotment - nearby, cap - alive)
 		for i in want:
 			var drawn := world.draw_ambient(region_id, 1.0)
 			if drawn < 1.0:
@@ -222,7 +230,7 @@ func _embodiment_tick() -> void:
 			if building_id != -1:
 				at = _interior_spawn_pos(building_id)
 			else:
-				at = _ring_spawn_pos(ppos)
+				at = _ring_spawn_pos(ppos, peer)
 			if at == Vector3.INF:
 				world.return_zombies("region", region_id, 1.0, ppos.x, ppos.z)
 				break
@@ -251,10 +259,19 @@ func _embodied_near(pos: Vector3, radius: float, kind: String) -> int:
 	return count
 
 
-func _ring_spawn_pos(around: Vector3) -> Vector3:
+func _ring_spawn_pos(around: Vector3, peer := -1) -> Vector3:
 	var min_d := float(p("embody_min_spawn_dist"))
+	var bias: Dictionary = _spawn_bias.get(peer, {})
+	if not bias.is_empty() and Time.get_ticks_msec() / 1000.0 > float(bias.until):
+		_spawn_bias.erase(peer)
+		bias = {}
 	for attempt in 14:
 		var angle := _rng.randf() * TAU
+		# Feed-in press (M7): most placements lean toward the player's
+		# travel heading — the street ahead thickens. Same constraints,
+		# same conservation, same dice.
+		if not bias.is_empty() and _rng.randf() < 0.7:
+			angle = float(bias.heading) + _rng.randf_range(-0.7, 0.7)
 		var dist := _rng.randf_range(min_d, float(p("embody_radius")) - 2.0)
 		var at := around + Vector3(cos(angle), 0, sin(angle)) * dist
 		if _spawn_ok(at, min_d):
@@ -462,7 +479,12 @@ func _tick_corpses(delta: float) -> void:
 
 var _last_pos := {}              # peer -> Vector3 (host-observed motion)
 var _speed := {}                 # peer -> m/s
+var _heading := {}               # peer -> radians of last real movement (M7)
 var _collapsed := {}             # peer -> true once terminal collapse fired
+
+# M7: Director outbox orders currently being expressed by this scene layer.
+var _spawn_bias := {}            # pid -> { heading: float, until: float msec }
+var _quiet_until := 0.0          # msec until which ambient embodiment halves
 
 
 func _effects(pid: int) -> Dictionary:
@@ -562,6 +584,7 @@ func resolve_attack(zombie: Zombie, peer: int) -> void:
 		BodySystem.on_bite(world, pid, location,
 			_rng.randf() < float(p("strain_establish_chance")))
 		add_trauma(peer, float(p("trauma_bite")))
+		world.director_note_harm(pid, "bite")   # major wound: grace follows (M7)
 		_refresh_fx(pid)
 		Net.push_impression(peer, "Teeth sink into your %s." % BodySystem.location_label(location))
 	else:
@@ -622,6 +645,9 @@ func _tick_body(delta: float) -> void:
 		var peer := int(str(body.name))
 		var last: Vector3 = _last_pos.get(peer, body.global_position)
 		_speed[peer] = (body.global_position - last).length() / maxf(delta, 0.001)
+		if _speed[peer] > 0.5:
+			var motion: Vector3 = body.global_position - last
+			_heading[peer] = atan2(motion.x, motion.z)
 		_last_pos[peer] = body.global_position
 		if _painkiller.get(peer, 0.0) > 0.0:
 			_painkiller[peer] -= delta
@@ -663,6 +689,19 @@ func _nearest_zombie_dist(pos: Vector3) -> float:
 		if zombie.state != "dead" and not zombie.is_queued_for_deletion():
 			best = minf(best, pos.distance_to(zombie.global_position))
 	return best
+
+
+func _genuine_threat(peer: int, pos: Vector3) -> bool:
+	for zombie in zombies_node.get_children():
+		if zombie.state == "dead" or zombie.is_queued_for_deletion():
+			continue
+		if pos.distance_to(zombie.global_position) < 8.0:
+			return true
+		if (zombie.state == "chase" or zombie.state == "grabbing") \
+				and zombie.get("_target_peer") == peer \
+				and pos.distance_to(zombie.global_position) < 45.0:
+			return true
+	return false
 
 
 var _last_body_push := {}        # peer -> hash of last sent payloads
@@ -783,6 +822,8 @@ func _go_down(peer: int) -> void:
 				zombie._has_goal = false
 		_grabs.erase(peer)
 	SimClock.world.log_event("player", "Survivor %d was dragged down by the dead." % Net.player_id_for(peer))
+	# The pacing law's harm note (M7): a mandatory grace window follows.
+	SimClock.world.director_note_harm(Net.player_id_for(peer), "downed")
 	# Watching a partner go under leaves a mark (M6 morale).
 	var body := players_node.get_node_or_null(str(peer))
 	if body != null:
@@ -927,6 +968,14 @@ func _tick_needs_layer() -> void:
 			"exertion": float(p("need_exertion_factor")) if body.get("is_sprinting") == true else 1.0,
 			"trauma01": _trauma.get(peer, 0.0) / float(p("trauma_downed_threshold")),
 			"sleeping": _sleeping.has(peer),
+			# M7 Director signals: where the body is and whether the world
+			# GENUINELY threatens it right now (the safety-recency input) —
+			# an oblivious wanderer thirteen meters away is scenery, not
+			# threat; a chase or contact range is threat.
+			"x": body.global_position.x, "z": body.global_position.z,
+			"region": region_id,
+			"heading": _heading.get(peer, body.rotation.y),
+			"threat_near": _genuine_threat(peer, body.global_position),
 		})
 
 		# Deep cold is a real-time emergency once shivering stops.
@@ -1032,6 +1081,109 @@ func do_fill(peer: int, building_id: int) -> void:
 	Net.push_impression(peer, result.get("message", result.get("reason", "")))
 
 
+# -------------------------------------------------- Director outbox (M7)
+# The sim's Director speaks only in orders this layer expresses as ORDINARY
+# stimuli: a distant shriek is a micro-noise like any zombie's, a spawn bias
+# reweights placement the embodiment tick was already rolling randomly, a
+# quiet order shrinks the ambient allotment. No private channels, nothing a
+# player could forensically tell apart from the world's own behavior.
+
+func _drain_director_outbox() -> void:
+	if SimClock.world == null:
+		return
+	var now := Time.get_ticks_msec() / 1000.0
+	for order in SimClock.world.director_outbox:
+		match order.kind:
+			"horde_vocal":
+				# A far-off mass vocalization from the horde's REAL position;
+				# radius reaches the nearest player's ears and no further
+				# than the sound plausibly carries.
+				var at := Vector3(order.x, 0, order.y)
+				var reach: float = minf(nearest_player_dist(at) + 25.0, 500.0)
+				bus.emit_micro(at, reach, "zombie_shriek")
+			"spawn_bias":
+				_spawn_bias[int(order.pid)] = { "heading": float(order.heading),
+					"until": now + float(order.ticks) }
+			"quiet_embodiment":
+				_quiet_until = now + float(order.ticks)
+	SimClock.world.director_outbox.clear()
+
+
+# ------------------------------------------------- escalation tier (M7)
+# The hidden-roll third outcome, wired: a defined set of risky interactions
+# now resolves success / success-with-cost / escalation. Cost is noise — a
+# clatter the street hears. Escalation is the PbtA miss made real: the same
+# clatter PLUS a Director trigger, so failure stops meaning "nothing
+# happened" and starts meaning "the world answers". Exhaustion and despair
+# (the M6 roll penalty) make fumbles likelier, which is exactly fair.
+# Wired interactions (documented in DESIGN.md): opening noisy container
+# types, treating under pressure, reloading in contact, and opening a
+# barricaded building's door (forced entry).
+
+const NOISY_CONTAINERS := ["garage", "display_case", "shelf", "store_shelf"]
+const ESCALATION_LINES := {
+	"noisy_container": "The whole shelf comes down behind you.",
+	"treatment_pressure": "Your hands shake; the wrapper tears loud as a shot.",
+	"reload_contact": "The magazine slips — brass rings across the floor.",
+	"forced_entry": "The plank splits with a crack that carries.",
+}
+const COST_LINES := {
+	"noisy_container": "Something metal clatters out and rolls.",
+	"treatment_pressure": "You fumble it once. The sound seems enormous.",
+	"reload_contact": "The reload goes ugly — a scrape, a click, too slow.",
+	"forced_entry": "The wood groans loud before it gives.",
+}
+
+var _last_risk_roll := {}        # peer -> msec (no spam-rolling one shelf)
+
+
+func roll_interaction(peer: int, kind: String, pos: Vector3, forced_roll := -1) -> String:
+	if SimClock.world == null:
+		return "ok"
+	var now := Time.get_ticks_msec()
+	if forced_roll <= 0 and now - int(_last_risk_roll.get(peer, -100000)) < 4000:
+		return "ok"
+	_last_risk_roll[peer] = now
+	var pid := Net.player_id_for(peer)
+	var roll: int = forced_roll if forced_roll > 0 else _rng.randi_range(1, 20)
+	roll -= int(_effects(pid).roll_penalty)
+	if roll <= int(p("escalation_fail_at")):
+		bus.emit_loud(pos, float(p("clatter_noise_micro")), "clatter",
+			float(p("clatter_noise_sim")), pid)
+		SimClock.world.director_trigger(pid, pos.x, pos.z, kind)
+		Net.push_impression(peer, ESCALATION_LINES.get(kind, "That was far too loud."))
+		return "escalation"
+	if roll <= int(p("escalation_cost_at")):
+		bus.emit_loud(pos, float(p("clatter_noise_micro")), "clatter",
+			float(p("clatter_noise_sim")), pid)
+		Net.push_impression(peer, COST_LINES.get(kind, "A clatter — you freeze, listening."))
+		return "cost"
+	return "ok"
+
+
+## Container-open risk: only the noisy types roll.
+func on_container_opened(peer: int, container_id: int) -> void:
+	if SimClock.world == null or not SimClock.world.containers.has(container_id):
+		return
+	var container: Dictionary = SimClock.world.containers[container_id]
+	if not NOISY_CONTAINERS.has(str(container.type)):
+		return
+	var b: Dictionary = SimClock.world.buildings[container.building_id]
+	roll_interaction(peer, "noisy_container", Vector3(b.x, 0, b.y))
+
+
+## Door-open risk: forced entry on barricaded-scenario buildings (host only
+## knows the scenario for geometry inside its own bubble; outside it, the
+## door is just a door).
+func on_door_opened(peer: int, building_id: int) -> void:
+	if streamer == null or not streamer.records.has(building_id):
+		return
+	var rec: Dictionary = streamer.records[building_id]
+	if rec.plan_result == null or str(rec.plan_result.report.scenario) != "barricaded":
+		return
+	roll_interaction(peer, "forced_entry", Vector3(rec.pos.x, 0, rec.pos.y))
+
+
 # ------------------------------------------------ treatment and amputation
 # Hold-durations run on the requesting client (same trust model as revive
 # and struggle cadence — documented); the host validates range, items,
@@ -1085,6 +1237,10 @@ func do_treat(treater_peer: int, target_peer: int, item_name: String) -> void:
 		if treater_peer != target_peer:
 			Net.push_impression(target_peer, "Hands steadier than yours see to it. %s" % result.message)
 		_push_body_state(target_peer)
+		# Treatment under pressure (M7): working on a body with the dead
+		# this close is a risky interaction.
+		if _nearest_zombie_dist(treater.global_position) < 15.0:
+			roll_interaction(treater_peer, "treatment_pressure", treater.global_position)
 	Net.push_treat_result(treater_peer, result)
 
 
@@ -1237,6 +1393,13 @@ func do_reload(peer: int) -> void:
 	if _pistol_mag.get(peer, 0) >= int(p("pistol_mag_size")):
 		return
 	_reloading[peer] = float(p("pistol_reload_time"))
+	# Reloading in contact (M7): a risky interaction; a fumble slows the
+	# reload on top of the noise it makes.
+	var body := players_node.get_node_or_null(str(peer))
+	if body != null and _nearest_zombie_dist(body.global_position) < 10.0:
+		var outcome := roll_interaction(peer, "reload_contact", body.global_position)
+		if outcome != "ok":
+			_reloading[peer] += 1.0
 	Net.push_action_result(peer, "reload_started", true)
 
 

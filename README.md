@@ -1,4 +1,4 @@
-# Zombie Sim - Milestones 1-6
+# Zombie Sim - Milestones 1-7
 
 Untitled co-op zombie survival simulation. Milestone 1 built the **headless
 world simulation**: a procedurally generated town whose state ticks forward on
@@ -45,6 +45,17 @@ defenseless in a running world; if everyone sleeps, the night compresses);
 and morale never becomes a meter -- it shows up where the design wants it,
 in hidden-roll outcomes, verified statistically. Conservation evolved once
 more: worldgen + ledgered inflows == held + ledgered outflows, exact.
+
+Milestone 7 added **the Director** -- a host-only pacing intelligence with
+tabletop-GM DNA that reads the tension state the world already maintains
+and nudges through inputs the simulation already understands: real groups
+making real noise, hordes answering noises the players actually made,
+scavenger routes bending, quiet windows around the badly hurt. It never
+spawns, never scripts, telegraphs before it strikes, honors grace windows
+after every downing, and stays forensically indistinguishable from the
+world acting alone. Risky interactions (noisy shelves, treating under
+pressure, reloading in contact, forced entry) gained the escalation tier:
+failure now means the world answers.
 
 See [docs/DESIGN.md](docs/DESIGN.md) for architecture decisions, including
 THE GRID LAW for building modules and the assets register convention in
@@ -115,6 +126,14 @@ Everything is drivable without a window (`godot --headless --path . -- <args>`):
                                       M6 in-scene: sleep fast-pass, grid
                                       lighting vs zombie sight, morale stats
 --sleep-host / --sleep-probe=IP       two instances: sleeper vulnerability
+--director-sim-test | --director-determinism
+                                      M7 pure-sim: budget/pacing laws, hashes
+--director-contrast [--careful] --minutes=N
+                                      scripted session for the audited ledger
+--director-grace-test | --director-escalation-test
+                                      grace after a real downing; the wired
+                                      escalation tier end to end
+--director-audit --db=PATH            the deniability forensic pass
 ```
 
 In the town: **F** shove, **LMB** attack with the selected slot (**1**

@@ -19,14 +19,17 @@ func tick(world: SimWorld) -> void:
 	var radius_per_mag := float(world.p("noise_radius_per_magnitude"))
 	var response_rate := float(world.p("zombie_response_rate"))
 
-	# Draw ambient zombies toward each active noise, then decay it.
+	# Draw ambient zombies toward each active noise, then decay it. M7: the
+	# Director's quiet windows damp the pull around the badly hurt — grace
+	# expressed through the same pipeline as pressure.
 	for ev in world.noise_events:
 		var reach: float = ev.magnitude * radius_per_mag
+		var quiet := DirectorSystem.quiet_factor(world, ev.x, ev.y)
 		for region_id in world.regions:
 			var region: Dictionary = world.regions[region_id]
 			var dist: float = Vector2(ev.x, ev.y).distance_to(Vector2(region.cx, region.cy))
 			if dist < reach + region.radius:
-				var pull: float = region.density * response_rate * minf(1.0, ev.magnitude / 100.0)
+				var pull: float = region.density * response_rate * minf(1.0, ev.magnitude / 100.0) * quiet
 				pull = minf(pull, region.density)
 				region.density -= pull
 				ev.drifters += pull

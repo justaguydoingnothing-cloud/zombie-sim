@@ -45,6 +45,16 @@ func tick(world: SimWorld) -> void:
 # --------------------------------------------------------------- decisions
 
 func _choose_trip(world: SimWorld, g: Dictionary) -> void:
+	# M7: a Director nudge chooses TIMING and TARGET among the already
+	# desperate — eligibility (the threshold) is never bypassed.
+	if g.desperation >= float(world.p("raid_threshold")):
+		var nudged := DirectorSystem.take_raid_nudge(world, g.id)
+		if nudged != -1:
+			g.raid_target_group_id = nudged
+			g.state = "raid_travel"
+			world.log_event("raid", "%s sets out to raid %s (desperation %.2f)." %
+				[g.name, world.groups[nudged].name, g.desperation])
+			return
 	if g.desperation >= float(world.p("raid_threshold")) and world.rng.randf() < float(world.p("raid_chance")):
 		var victim_id := _pick_raid_victim(world, g)
 		if victim_id != -1:
@@ -81,6 +91,10 @@ func _pick_scavenge_target(world: SimWorld, g: Dictionary) -> int:
 		var value := _building_value(world, building_id, profile)
 		if value <= 0.01:
 			continue
+		# M7: Director route/cache biases — the same weighted-random pick,
+		# with a thumb on the scale (>1 bends routes toward a district,
+		# <1 is the world's generosity leaving local stocks alone).
+		value *= DirectorSystem.bias_mult(world, g.id, int(world.buildings[building_id].region_id))
 		var dist: float = home.distance_to(_building_pos(world, building_id))
 		var score: float = value / (1.0 + dist / float(world.p("dist_score_scale")))
 		scored.append([score, building_id])
